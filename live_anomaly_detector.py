@@ -873,7 +873,7 @@ class LiveAnomalyDetector:
     Live anomaly detection system that monitors for new logs and processes them.
     """
     
-    def __init__(self, current_dir: str, models_dir: str):
+    def __init__(self, current_dir: str, models_dir: str, out_dir: str | None = None):
         """Initialize the live detector."""
         self.current_dir = Path(current_dir)
         self.models_dir = Path(models_dir)
@@ -882,7 +882,10 @@ class LiveAnomalyDetector:
         self.scalers = {}
         self.feature_columns = {}
         self.load_models()
+        self.out_dir = out_dir
         self.rules_engine = YAMLRulesEngine(rules_path=args.rules, state_db_path=args.state_db)
+        metrics_db = Path(self.out_dir or self.models_dir) / "metrics.sqlite"
+        self.drift = LiveDriftMonitor(str(metrics_db), params=getattr(self.rules_engine, "params", {}))
     def load_models(self):
         """Load all trained models."""
         logger.info("📖 Loading trained models...")
@@ -1354,81 +1357,133 @@ class LiveAnomalyDetector:
     def detect_anomalies(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
         """
         Detect anomalies in the data using trained models.
+        - Führt Rules-Engine (live) aus und speichert Rule-Hits (CSV).
+        - Skaliert Features, erzeugt Vorhersagen (IF + OCSVM).
+        - Loggt Scores/Labels in LiveDriftMonitor (downsampled).
+        - Prüft via Monitor auf Drift und stößt ggf. Retrain (Rolling Window) an.
         """
+        if df is None or df.empty:
+            return pd.DataFrame()
+
         if protocol not in self.models:
             logger.warning(f"⚠️ No model available for {protocol}")
             return pd.DataFrame()
-        
+
         try:
-            # Extract features
+            # --- Features extrahieren ---
             features_df = self.extract_features_for_detection(df, protocol)
-            
-            if features_df.empty:
+            if features_df is None or features_df.empty:
                 logger.warning(f"⚠️ No features extracted for {protocol}")
                 return pd.DataFrame()
-            
-            rule_hits = self.rules_engine.process(protocol, df, source="live")
-            if rule_hits is not None and not rule_hits.empty:
-                ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-                out_path = Path(self.out_dir or ".") / f"rules_{protocol}_{ts}.csv"
-                rule_hits.to_csv(out_path, index=False)
-                logger.warning(f"🚨 Rules fired for {protocol}: {len(rule_hits)} rows (post-whitelist) -> {out_path}")
 
-            # Get model data
+            # --- Rules Engine (live) ---
+            if getattr(self, "rules_engine", None) is not None:
+                try:
+                    rule_hits = self.rules_engine.process(protocol, df, source="live")
+                    if isinstance(rule_hits, pd.DataFrame) and not rule_hits.empty:
+                        ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+                        out_path = Path(self.out_dir or ".") / f"rules_{protocol}_{ts}.csv"
+                        rule_hits.to_csv(out_path, index=False)
+                        logger.warning(f"🚨 Rules fired for {protocol}: {len(rule_hits)} rows (post-whitelist) -> {out_path}")
+                except Exception:
+                    logger.exception(f"[RULES][{protocol}] processing failed")
+
+            # --- Modellteile holen ---
             model_data = self.models[protocol]
-            scaler = model_data['scaler']
-            iso_forest = model_data['isolation_forest']
-            oc_svm = model_data['one_class_svm']
-            expected_features = model_data['feature_columns']
-            
-            # Ensure we have the expected features
-            missing_features = set(expected_features) - set(features_df.columns)
-            if missing_features:
-                logger.warning(f"⚠️ Missing features for {protocol}: {missing_features}")
-                # Add missing features with zeros
-                for feature in missing_features:
-                    features_df[feature] = 0
-            
-            # Select only expected features
-            features_df = features_df[expected_features]
-            
-            # Remove NaN values
-            features_df = features_df.dropna()
-            
-            if features_df.empty:
+            scaler     = model_data["scaler"]
+            iso_forest = model_data["isolation_forest"]
+            oc_svm     = model_data["one_class_svm"]
+            expected   = model_data["feature_columns"]
+
+            # Erwartete Features sicherstellen (fehlende = 0)
+            missing = [c for c in expected if c not in features_df.columns]
+            for c in missing:
+                features_df[c] = 0.0
+            X = features_df[expected].copy().replace([np.inf, -np.inf], np.nan).dropna()
+            if X.empty:
                 logger.warning(f"⚠️ No valid data after feature extraction for {protocol}")
                 return pd.DataFrame()
-            
-            # Scale features
-            X_scaled = scaler.transform(features_df)
-            
-            # Run anomaly detection
-            iso_predictions = iso_forest.predict(X_scaled)
-            svm_predictions = oc_svm.predict(X_scaled)
-            
-            # Combine predictions (1 = normal, -1 = anomaly)
-            combined_predictions = (iso_predictions + svm_predictions) / 2
-            
-            # Create results DataFrame
-            results_df = df.copy()
-            results_df['anomaly_score'] = combined_predictions
-            results_df['is_anomaly'] = combined_predictions < 0
-            results_df['protocol'] = protocol
-            results_df['detection_time'] = datetime.now().isoformat()
-            
-            # Filter anomalies
-            anomalies_df = results_df[results_df['is_anomaly'] == True]
-            
+
+            # --- Skalieren ---
+            X_scaled = scaler.transform(X)
+
+            # --- Scores (größer = anomaler) ---
+            try:
+                s_if = -iso_forest.score_samples(X_scaled)   # IF: kleiner = anomaler -> invertieren
+            except Exception:
+                s_if = -iso_forest.decision_function(X_scaled)
+            s_svm = -oc_svm.decision_function(X_scaled)      # OCSVM: <0 anomaler -> invertieren
+
+            # --- Vorhersagen ---
+            iso_pred = iso_forest.predict(X_scaled)
+            svm_pred = oc_svm.predict(X_scaled)
+            combined = (iso_pred + svm_pred) / 2.0
+            anomaly_mask = (combined < 0)
+
+            # --- Ergebnisse zurück auf Original-DF mappen ---
+            # (nutzt Index-Ausrichtung durch X aus)
+            results_df = df.loc[X.index].copy()
+            results_df["anomaly_score_if"]  = pd.Series(s_if,  index=X.index)
+            results_df["anomaly_score_svm"] = pd.Series(s_svm, index=X.index)
+            results_df["is_anomaly"]        = pd.Series(anomaly_mask, index=X.index).astype(bool)
+            results_df["protocol"]          = protocol
+            results_df["detection_time"]    = datetime.now().isoformat()
+
+            anomalies_df = results_df[results_df["is_anomaly"]]
+
+            # --- Scores/Labels im Drift-Monitor loggen + evtl. Retrain triggern ---
+            if getattr(self, "drift", None) is not None:
+                try:
+                    ts_series = df["ts"] if "ts" in df.columns else None
+                    self.drift.log_batch(protocol,
+                                         scores_if=s_if,
+                                         scores_svm=s_svm,
+                                         anomalies_mask=anomaly_mask.astype(bool).to_numpy(),
+                                         ts_series=ts_series)
+
+                    # Callback zum Retrain (Subprozess; blockiert nicht)
+                    def _retrain_cb(days: int):
+                        import subprocess, sys
+                        data_dir   = getattr(self, "data_dir", "/usr/local/zeek/logs")
+                        models_dir = str(getattr(self, "models_dir", "trained_models"))
+                        # versuche Rules-Pfad herzuleiten; sonst fallback "rules.yaml"
+                        rules_path = getattr(self, "rules_path", None)
+                        if rules_path is None and getattr(self, "rules_engine", None) is not None:
+                            rules_path = getattr(self.rules_engine, "rules_path", None)
+                        if rules_path is None:
+                            rules_path = "rules.yaml"
+
+                        cmd = [
+                            sys.executable, "integrated_ml_pipeline_in_memory.py",
+                            "--data-dir", str(data_dir),
+                            "--models-dir", models_dir,
+                            "--rules", str(rules_path),
+                            "--retrain-days", str(days),
+                        ]
+                        # unblocking start
+                        try:
+                            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            logger.info(f"♻️ Triggered background retrain for {protocol} (window {days}d).")
+                        except Exception:
+                            logger.exception("Failed to spawn retrain process")
+
+                    # Monitor prüft intern Cooldown & Heuristiken
+                    self.drift.maybe_trigger_retrain(protocol, _retrain_cb)
+                except Exception:
+                    logger.exception("[DRIFT] logging/trigger failed")
+
+            # --- Rückgabe ---
             if not anomalies_df.empty:
                 logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol}")
                 return anomalies_df
             else:
                 logger.info(f"✅ No anomalies detected in {protocol}")
                 return pd.DataFrame()
-                
+
         except Exception as e:
             logger.error(f"❌ Error detecting anomalies for {protocol}: {e}")
             return pd.DataFrame()
+
     
     def process_log_file(self, log_file_path: Path):
         """
@@ -1493,7 +1548,157 @@ class LiveAnomalyDetector:
             logger.info("⏹️ Monitoring stopped by user")
         except Exception as e:
             logger.error(f"❌ Error in monitoring: {e}")
+class LiveDriftMonitor:
+    """
+    Loggt (downsampled) Scores & Labels pro Protokoll; prüft Drift
+    und kann einen Retrain-Callback auslösen.
+    DB: models_dir/metrics.sqlite
+    """
+    def __init__(self, db_path: str, params: dict | None = None):
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.cur = self.db.cursor()
+        self.cur.execute("""CREATE TABLE IF NOT EXISTS metrics(
+            ts REAL, protocol TEXT, score_if REAL, score_svm REAL, is_anom INTEGER
+        )""")
+        self.cur.execute("""CREATE TABLE IF NOT EXISTS control(
+            k TEXT PRIMARY KEY, v REAL
+        )""")
+        self.db.commit()
 
+        p = params or {}
+        r = p.get("retrain", {})
+        # Default-Heuristiken
+        self.window_days   = int(r.get("window_days", 10))
+        self.cooldown_h    = int(r.get("cooldown_hours", 12))
+        self.check_every   = int(r.get("check_every_batches", 10))
+        self.min_24h       = int(r.get("min_samples_24h", 5000))
+        self.rate_24h_thr  = float(r.get("anomaly_rate_24h_threshold", 0.02))  # 2%
+        self.rate_mult     = float(r.get("anomaly_rate_multiplier", 2.0))      # 24h ≥ 2x 7d
+        self.ks_alpha      = float(r.get("ks_alpha", 0.01))
+        self.ks_min_D      = float(r.get("ks_min_D", 0.20))
+        self.sample_per_batch = int(r.get("sample_per_batch", 1000))          # Downsample pro Batch
+
+        self.batch_counter = 0
+        metrics_db = Path(self.out_dir or self.models_dir) / "metrics.sqlite"    
+        self.drift = LiveDriftMonitor(str(metrics_db), params=getattr(self.rules_engine, "params", {}))
+
+    # Einfache 2-Sample-KS-Statistik (ohne SciPy)
+    @staticmethod
+    def _ks_2samp(x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+        x = np.asarray(x, float); y = np.asarray(y, float)
+        if x.size == 0 or y.size == 0:
+            return 0.0, 1.0
+        x = np.sort(x); y = np.sort(y)
+        nx = x.size; ny = y.size
+        i = j = 0
+        cdf_x = cdf_y = 0.0
+        d = 0.0
+        while i < nx and j < ny:
+            if x[i] <= y[j]:
+                i += 1; cdf_x = i / nx
+            else:
+                j += 1; cdf_y = j / ny
+            d = max(d, abs(cdf_x - cdf_y))
+        # asymptotische p-Value
+        en = math.sqrt(nx * ny / (nx + ny))
+        lam = (en + 0.12 + 0.11/en) * d
+        # 1 - 2 * sum_{k=1..∞} (-1)^{k-1} e^{-2 k^2 lam^2}
+        s = 0.0; sign = 1.0
+        for k in range(1, 101):
+            s += sign * math.exp(-2.0 * (k*k) * (lam*lam))
+            sign *= -1.0
+        p = max(0.0, min(1.0, 1.0 - 2.0*s))
+        return d, p
+
+    def log_batch(self, protocol: str,
+                  scores_if: np.ndarray, scores_svm: np.ndarray,
+                  anomalies_mask: np.ndarray,
+                  ts_series: pd.Series | None = None):
+        """Downsample und schreiben."""
+        n = len(scores_if)
+        if n == 0: return
+        idx = np.arange(n)
+        if n > self.sample_per_batch:
+            idx = np.random.choice(idx, size=self.sample_per_batch, replace=False)
+        ts_now = time.time()
+        if ts_series is not None:
+            try:
+                ts_vals = pd.to_numeric(ts_series, errors="coerce").fillna(ts_now).to_numpy()
+            except Exception:
+                ts_vals = np.full(idx.size, ts_now, float)
+        else:
+            ts_vals = np.full(idx.size, ts_now, float)
+        batch = [
+            (float(ts_vals[i]), protocol, float(scores_if[i]), float(scores_svm[i]),
+             int(1 if anomalies_mask[i] else 0))
+            for i in idx
+        ]
+        self.cur.executemany("INSERT INTO metrics(ts, protocol, score_if, score_svm, is_anom) VALUES (?,?,?,?,?)", batch)
+        self.db.commit()
+
+    def _get_control(self, key: str) -> float | None:
+        self.cur.execute("SELECT v FROM control WHERE k=?", (key,))
+        row = self.cur.fetchone()
+        return None if row is None else float(row[0])
+
+    def _set_control(self, key: str, val: float):
+        self.cur.execute("INSERT INTO control(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, float(val)))
+        self.db.commit()
+
+    def _stats_window(self, protocol: str, since_s: float) -> tuple[int, int]:
+        self.cur.execute("SELECT COUNT(*), COALESCE(SUM(is_anom),0) FROM metrics WHERE protocol=? AND ts>=?",
+                         (protocol, since_s))
+        c, a = self.cur.fetchone()
+        return int(c or 0), int(a or 0)
+
+    def _fetch_scores(self, protocol: str, start_s: float, end_s: float, limit: int = 20000) -> np.ndarray:
+        self.cur.execute("""SELECT score_if FROM metrics
+                            WHERE protocol=? AND ts BETWEEN ? AND ?
+                            LIMIT ?""", (protocol, start_s, end_s, int(limit)))
+        rows = self.cur.fetchall()
+        if not rows: return np.array([], float)
+        return np.asarray([float(r[0]) for r in rows], float)
+
+    def maybe_trigger_retrain(self, protocol: str, retrain_callback) -> bool:
+        """Prüft Heuristiken und ruft callback(window_days) auf, wenn Drift."""
+        self.batch_counter += 1
+        if self.batch_counter % self.check_every != 0:
+            return False
+
+        now = time.time()
+        # Cooldown
+        last = self._get_control("last_retrain_ts") or 0.0
+        if now - last < self.cooldown_h * 3600:
+            return False
+
+        # Anomalieraten
+        c24, a24 = self._stats_window(protocol, now - 24*3600)
+        c7d, a7d = self._stats_window(protocol, now - 7*24*3600)
+        if c24 < self.min_24h or c7d == 0:
+            return False
+
+        rate24 = a24 / max(1, c24)
+        rate7d = a7d / max(1, c7d)
+
+        rate_trigger = (rate24 >= self.rate_24h_thr) and (rate24 >= self.rate_mult * rate7d)
+
+        # KS-Drift (24h vs. vorangegangene 6 Tage)
+        x = self._fetch_scores(protocol, now - 24*3600, now)
+        y = self._fetch_scores(protocol, now - 7*24*3600, now - 24*3600)
+        ks_trigger = False
+        if x.size >= 500 and y.size >= 500:
+            D, p = self._ks_2samp(x, y)
+            ks_trigger = (D >= self.ks_min_D) and (p <= self.ks_alpha)
+
+        if rate_trigger or ks_trigger:
+            try:
+                retrain_callback(self.window_days)
+                self._set_control("last_retrain_ts", now)
+                return True
+            except Exception:
+                # im Zweifel kein Crash im Livepfad
+                return False
+        return False
 def main():
     parser = argparse.ArgumentParser(description="Live Anomaly Detection System")
     parser.add_argument("--current-dir", default="/home/ubuntu/NSA/current", 
