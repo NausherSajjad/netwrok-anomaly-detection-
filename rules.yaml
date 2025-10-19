@@ -33,7 +33,17 @@ params:
   alerts:
     store_alerts: true
     suppress_whitelisted: true
-
+  retrain:
+    enable: true
+    window_days: 10
+    cooldown_hours: 12
+    check_every_batches: 10
+    min_samples_24h: 5000
+    anomaly_rate_24h_threshold: 0.02
+    anomaly_rate_multiplier: 2.0
+    ks_alpha: 0.01
+    ks_min_D: 0.20
+    sample_per_batch: 1000
 rules:
   # -------- conn --------
   - id: long_connections
