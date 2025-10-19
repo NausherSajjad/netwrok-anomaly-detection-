@@ -3,7 +3,4 @@ venv/
 lean_training_data/
 detection_results/
 logs/
-trained_models/*.sqlite
-trained_models/*.sqlite-shm
-trained_models/*.sqlite-wal
-
+trained_models/
