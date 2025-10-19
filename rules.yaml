@@ -1,0 +1,320 @@
+params:
+  # Rolling-State Fenster (für builtins)
+  state_window_hours: 48
+  dns_window_hours: 24
+  dns_unused_hours: 24
+  smtp_window_hours: 1
+  tls_correlation_window_seconds: 120
+  # Schwellen für builtins
+  smtp_bruteforce_threshold: 20
+  reconnect_threshold: 20
+  multi_ports_threshold: 10
+  first_seen_only_local_orig: true
+  # Lokale Netze
+  local_cidrs: ["10.0.0.0/18","192.168.10.0/24","172.16.0.0/18"]
+  first_seen_only_local_orig: true 
+  first_seen_train_sample: 1
+  # Bekannte Ports (für "unknown ports")
+  known_ports: [53,80,123,443,22,25,110,143,995,993,3306,5432,3389,445,139,20,21,8080,8443]
+
+  # Heuristik-Schwellen
+  exfil_min_total_bytes: 50000000        # 50 MB
+  exfil_min_resp_bytes: 1000000          # 1 MB
+  dns_txt_entropy_gt: 4.2
+
+  # Auto-Whitelist
+  whitelist:
+    enable_auto: true
+    promote_after_hits: 50
+    promote_min_days: 5
+    ttl_days: 30
+
+  # Alert-Persistenz/Unterdrückung
+  alerts:
+    store_alerts: true
+    suppress_whitelisted: true
+
+rules:
+  # -------- conn --------
+  - id: long_connections
+    enabled: true
+    type: row
+    protocols: ["conn"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: duration, op: ">=", value: 600}    # >= 10 Minuten
+
+  - id: first_seen_pair
+    enabled: true
+    type: builtin
+    name: first_seen_pair   # Hinweis: wird beim State-Update erzeugt
+    protocols: ["conn"]
+    severity: low
+    whitelist_scope: pair_proto
+
+  - id: data_exfiltration
+    enabled: true
+    type: row
+    protocols: ["conn"]
+    severity: high
+    whitelist_scope: pair_proto
+    where:
+      - {col: orig_ip_bytes, op: ">=", value: "${params.exfil_min_total_bytes}"}
+      - {col: resp_ip_bytes, op: "<",  value: "${params.exfil_min_resp_bytes}"}
+
+  - id: unknown_ports
+    enabled: true
+    type: row
+    protocols: ["conn"]
+    severity: medium
+    whitelist_scope: pair_proto
+    where:
+      - {col: id.resp_p, op: "not_in", value: "${params.known_ports}"}
+
+  - id: port_zero
+    enabled: true
+    type: row
+    protocols: ["conn"]
+    severity: medium
+    whitelist_scope: pair_proto
+    where:
+      - {col: id.resp_p, op: "==", value: 0}
+
+  - id: multiple_reconnections
+    enabled: true
+    type: builtin
+    name: multiple_reconnections
+    protocols: ["conn"]
+    severity: medium
+    whitelist_scope: pair_proto
+
+  - id: connection_to_multiple_ports
+    enabled: true
+    type: builtin
+    name: connection_to_multiple_ports
+    protocols: ["conn"]
+    severity: medium
+    whitelist_scope: pair_proto
+
+  - id: private_ips
+    enabled: true
+    type: row
+    protocols: ["conn"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: id.resp_h, op: "is_private_ip", value: true}
+
+  # (outside local benötigt 'not_in_cidrs' oder invertierte Builtin-Logik – daher aus)
+  - id: private_outside_local
+    enabled: false
+    type: row
+    protocols: ["conn"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: id.resp_h, op: "is_private_ip", value: true}
+      - {col: id.resp_h, op: "in_cidrs", value: "${params.local_cidrs}"}  # müsste negiert werden
+
+
+  # -------- dns --------
+  - id: dns_arpa_scans
+    enabled: true
+    type: row
+    protocols: ["dns"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: qtype_name, op: "in", value: ["PTR","PTR4","PTR6"]}
+
+  - id: high_entropy_dns_txt
+    enabled: true
+    type: row
+    protocols: ["dns"]
+    severity: medium
+    whitelist_scope: pair_proto
+    where:
+      - {col: qtype_name, op: "in", value: ["TXT"]}
+      - {col: answers,   op: "entropy_gt", value: "${params.dns_txt_entropy_gt}"}
+
+  - id: invalid_dns
+    enabled: true
+    type: row
+    protocols: ["dns"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: rcode_name, op: "not_in", value: ["NOERROR","NOERROR_DNSSEC"]}
+
+  - id: no_dns_resolution
+    enabled: true
+    type: builtin
+    name: no_dns_resolution
+    protocols: ["conn"]
+    severity: medium
+    whitelist_scope: pair_proto
+
+  - id: dns_never_used
+    enabled: true
+    type: builtin
+    name: dns_never_used
+    protocols: ["dns","conn"]
+    severity: low
+    whitelist_scope: pair_proto
+
+  - id: non_ssl_443_no_tlslog
+    enabled: true
+    type: builtin
+    name: non_ssl_443_no_tlslog
+    protocols: ["conn"]
+    severity: medium
+    whitelist_scope: pair_proto
+
+  - id: non_ssl_on_443
+    enabled: true
+    type: builtin
+    name: non_ssl_on_443
+    protocols: ["conn"]
+    severity: medium
+    whitelist_scope: pair_proto
+
+  # (DGA heuristik – optional, falls du Entropie/Label-Längen nutzen willst)
+  - id: dga_like_queries
+    enabled: false
+    type: row
+    protocols: ["dns"]
+    severity: medium
+    whitelist_scope: pair_proto
+    where:
+      - {col: query, op: "entropy_gt", value: 3.8}
+
+  # -------- http --------
+  - id: weird_http_methods
+    enabled: true
+    type: row
+    protocols: ["http"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: method, op: "in", value: ["PUT","DELETE","CONNECT","TRACE","OPTIONS"]}
+
+  # -------- ssh --------
+  - id: ssh_success
+    enabled: true
+    type: row
+    protocols: ["ssh"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: auth_success, op: "in", value: ["T","true","1","True",1]}
+
+  - id: multiple_ssh_versions
+    enabled: true
+    type: builtin
+    name: multiple_ssh_versions
+    protocols: ["ssh"]
+    severity: low
+    whitelist_scope: pair_proto
+
+  # -------- smtp --------
+  - id: smtp_bad_reply
+    enabled: true
+    type: row
+    protocols: ["smtp"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: reply_code, op: "startswith", value: "5"}
+
+  - id: smtp_auth_fail
+    enabled: true
+    type: row
+    protocols: ["smtp"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: auth_success, op: "in", value: ["F","false","0","False",0]}
+
+  - id: smtp_bruteforce
+    enabled: true
+    type: builtin
+    name: smtp_bruteforce
+    protocols: ["smtp","conn"]
+    severity: medium
+    whitelist_scope: pair_proto
+
+  # -------- tls/ssl --------
+  - id: malicious_ja3
+    enabled: false
+    type: row
+    protocols: ["tls","ssl"]
+    severity: high
+    whitelist_scope: pair_proto
+    where:
+      - {col: ja3, op: "in", value: ["<put-bad-ja3-hash-here>"]}
+
+  - id: malicious_ssl_cert
+    enabled: false
+    type: row
+    protocols: ["tls","ssl"]
+    severity: high
+    whitelist_scope: pair_proto
+    where:
+      - {col: cert_hash, op: "in", value: ["<sha1-or-sha256>"]}
+
+  - id: incompatible_cn
+    enabled: false
+    type: row
+    protocols: ["tls","ssl"]
+    severity: medium
+    whitelist_scope: pair_proto
+    where:
+      - {col: server_name, op: "not_in", value: ["<requires_cert_cn_extraction>"]}
+
+  # -------- gre (über conn.service) --------
+  - id: gre_tunnels
+    enabled: true
+    type: row
+    protocols: ["conn"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: service, op: "icontains", value: "gre"}
+
+  # gre scan approximiert über multi-ports builtin
+  - id: gre_tunnel_scan
+    enabled: true
+    type: builtin
+    name: connection_to_multiple_ports
+    protocols: ["conn"]
+    severity: low
+    whitelist_scope: pair_proto
+
+  # -------- notice/weird (nur falls du diese Logs einliest) --------
+  - id: zeek_self_signed
+    enabled: false
+    type: row
+    protocols: ["notice"]
+    severity: low
+    whitelist_scope: pair_proto
+    where:
+      - {col: note, op: "contains", value: "SSL::SelfSigned"}
+
+  - id: zeek_invalid_cert
+    enabled: false
+    type: row
+    protocols: ["notice"]
+    severity: medium
+    whitelist_scope: pair_proto
+    where:
+      - {col: note, op: "contains", value: "SSL::Invalid_Server_Cert"}
+
+  - id: zeek_scans
+    enabled: false
+    type: row
+    protocols: ["notice","weird"]
+    severity: medium
+    whitelist_scope: pair_proto
+    where:
+      - {col: note, op: "regex", value: "Scan|Address_Scan|Port_Scan|Scan::"}

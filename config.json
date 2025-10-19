@@ -1,0 +1,353 @@
+{
+  "anomaly_detection": {
+    "output_directory": "anomaly_results",
+    "log_level": "INFO",
+    "scan_interval": 30,
+    "max_file_size_mb": 100,
+    "memory_limit_gb": 8,
+    "max_read_bytes_per_scan": 52428800
+  },
+  "protocols": {
+    "enabled": [
+      "conn",
+      "dns", 
+      "http",
+      "https",
+      "ftp",
+      "ssh",
+      "smtp",
+      "ntlm",
+      "kerberos",
+      "ldap",
+      "ldap_search",
+      "dhcp",
+      "ntp",
+      "snmp",
+      "syslog",
+      "quic",
+      "sip",
+      "tunnel",
+      "websocket",
+      "x509",
+      "files",
+      "dpd",
+      "mysql",
+      "known_services"
+    ],
+    "excluded": [
+      "analyzer",
+      "notice",
+      "weird",
+      "ssl",
+      "pe",
+      "stats",
+      "telemetry",
+      "smb_files",
+      "smb_mapping",
+      "mqtt_connect",
+      "radius",
+      "socks",
+      "known_certs",
+      "known_hosts"
+    ]
+  },
+  "features": {
+    "conn": {
+      "numeric": ["duration", "orig_bytes", "resp_bytes", "id.resp_p"],
+      "categorical": ["service", "proto"],
+      "text": ["id.orig_h", "id.resp_h"],
+      "derived": ["bytes_per_packet", "high_data_transfer", "long_session", "new_connection", "private_subnet_connection", "high_session_count"]
+    },
+    "dns": {
+      "numeric": ["id.resp_p", "query_length"],
+      "categorical": ["proto", "qtype", "qclass"],
+      "text": ["id.orig_h", "id.resp_h", "query"],
+      "derived": ["query_entropy", "answer_count"]
+    },
+    "http": {
+      "numeric": ["id.resp_p", "trans_depth", "request_body_len", "status_code"],
+      "categorical": ["method", "status_code"],
+      "text": ["id.orig_h", "id.resp_h", "host", "user_agent", "referrer", "username"],
+      "derived": ["suspicious_method", "suspicious_http_port", "large_post"]
+    },
+    "ssh": {
+      "numeric": ["id.resp_p", "auth_attempts"],
+      "categorical": ["auth_success"],
+      "text": ["id.orig_h", "id.resp_h"],
+      "derived": ["high_auth_attempts", "auth_failure", "non_standard_ssh_port"]
+    },
+    "ftp": {
+      "numeric": ["id.resp_p", "file_size"],
+      "categorical": ["reply_code"],
+      "text": ["id.orig_h", "id.resp_h", "user", "arg", "mime_type"],
+      "derived": ["error_reply"]
+    },
+    "smtp": {
+      "numeric": ["id.resp_p"],
+      "categorical": [],
+      "text": ["id.orig_h", "id.resp_h", "from", "to", "mailfrom", "rcptto", "user_agent"],
+      "derived": ["external_recipient"]
+    },
+    "ntlm": {
+      "numeric": ["id.resp_p"],
+      "categorical": ["success"],
+      "text": ["id.orig_h", "id.resp_h", "username", "hostname", "domainname"],
+      "derived": ["service_account", "auth_failure"]
+    },
+    "kerberos": {
+      "numeric": [],
+      "categorical": ["request_type", "service", "success"],
+      "text": ["id.orig_h", "id.resp_h", "error_msg", "username"],
+      "derived": ["auth_failure"]
+    },
+    "ldap": {
+      "numeric": ["id.resp_p", "rows", "response_size"],
+      "categorical": ["opcode", "result_code"],
+      "text": ["id.orig_h", "id.resp_h", "result_msg"],
+      "derived": ["failed_operation", "non_standard_ldap_port"]
+    },
+    "ldap_search": {
+      "numeric": ["id.resp_p"],
+      "categorical": ["scope", "deref"],
+      "text": ["id.orig_h", "id.resp_h", "attributes", "base_object", "filter", "extensions"],
+      "derived": ["broad_scope"]
+    },
+    "dhcp": {
+      "numeric": ["lease_time"],
+      "categorical": [],
+      "text": ["client_addr", "server_addr", "mac", "host_name", "client_fqdn", "assigned_addr"],
+      "derived": ["unusual_lease"]
+    },
+    "ntp": {
+      "numeric": ["version", "mode", "stratum", "poll"],
+      "categorical": [],
+      "text": ["id.orig_h", "id.resp_h"],
+      "derived": ["unusual_stratum"]
+    },
+    "snmp": {
+      "numeric": ["id.resp_p", "get_requests", "get_bulk_requests", "get_responses", "set_requests"],
+      "categorical": ["version", "community"],
+      "text": ["id.orig_h", "id.resp_h"],
+      "derived": ["weak_community", "has_set_requests"]
+    },
+    "syslog": {
+      "numeric": ["id.resp_p"],
+      "categorical": [],
+      "text": ["id.orig_h", "id.resp_h"],
+      "derived": ["non_standard_syslog_port"]
+    },
+    "quic": {
+      "numeric": ["id.resp_p"],
+      "categorical": [],
+      "text": ["id.orig_h", "id.resp_h"],
+      "derived": ["non_standard_port"]
+    },
+    "sip": {
+      "numeric": ["id.orig_p", "id.resp_p", "response_body_len"],
+      "categorical": ["method"],
+      "text": ["id.orig_h", "id.resp_h", "user_agent", "status_msg"],
+      "derived": ["suspicious_method", "non_standard_sip_port"]
+    },
+    "tunnel": {
+      "numeric": [],
+      "categorical": ["tunnel_type"],
+      "text": ["id.orig_h", "id.resp_h"],
+      "derived": ["rare_tunnel_type"]
+    },
+    "websocket": {
+      "numeric": ["id.resp_p"],
+      "categorical": [],
+      "text": ["id.orig_h", "id.resp_h", "key", "origin"],
+      "derived": ["suspicious_ws_port"]
+    },
+    "x509": {
+      "numeric": [],
+      "categorical": [],
+      "text": ["issuer", "key_length", "not_valid_after", "not_valid_before", "origin"],
+      "derived": ["weak_key"]
+    },
+    "files": {
+      "numeric": ["total_bytes", "missing_bytes", "extracted_size", "overflow_bytes"],
+      "categorical": ["source", "mime_type"],
+      "text": ["rx_hosts", "analyzers", "sha256"],
+      "derived": ["suspicious_mime", "large_file"]
+    },
+    "dpd": {
+      "numeric": ["id.resp_p"],
+      "categorical": ["proto", "analyzer"],
+      "text": ["id.orig_h", "id.resp_h", "failure_reason"],
+      "derived": ["no_analyzer", "failure_detected"]
+    },
+    "mysql": {
+      "numeric": ["id.resp_p", "rows", "response_size"],
+      "categorical": ["cmd", "success"],
+      "text": ["id.orig_h", "id.resp_h", "arg"],
+      "derived": ["suspicious_cmd", "non_standard_mysql_port"]
+    },
+    "known_services": {
+      "numeric": [],
+      "categorical": [],
+      "text": ["host", "port_proto", "service"],
+      "derived": ["new_service"]
+    }
+  },
+  "network_classification": {
+    "internal_subnets": [
+      "10.0.0.0/18",
+      "172.16.0.0/24", 
+      "127.0.0.0/8",
+      "::1/128",
+      "fc00::/7",
+      "fe80::/10"
+    ],
+    "dmz_subnets": [
+      "192.168.10.0/24"
+    ],
+    "external_indicators": [
+      "8.8.8.8",
+      "1.1.1.1",
+      "208.67.222.222"
+    ],
+    "organization_ranges": [
+      "194.56.218.0/24"
+    ]
+  },
+  "whitelist": {
+    "ips": [
+      "127.0.0.1",
+      "::1",
+      "192.168.1.1",
+      "10.0.0.1"
+    ],
+    "domains": [
+      "talus.ch",
+	  "DMZTALUS.LOCAL",
+	  "TDLZ2.TANKRED.CH"
+    ],
+    "ports": [
+
+    ],
+    "user_agents": [
+      "Mozilla/5.0",
+      "curl/7.68.0"
+    ],
+    "rules": [
+      {
+        "name": "Standard DNS Queries",
+        "conditions": {
+          "id.resp_p": 53,
+          "proto": "udp",
+          "service": "dns"
+        },
+        "enabled": true
+      },
+      {
+	"name": "SNMP NMS polling",
+	"protocol": "snmp",
+	"action": "suppress",
+	"conditions": [
+	  { "field": "community", "op": "eq", "value": "prtg" },
+	  { "field": "id.orig_h", "op": "in", "value": ["192.168.10.211"] },
+	  { "field": "id.resp_p", "op": "in", "value": [161, 162] }
+	],
+	"reason": "Approved SNMP polling to NMS"
+      },
+      {
+        "name": "Standard HTTP Traffic",
+        "conditions": {
+          "id.resp_p": 80,
+          "proto": "tcp",
+          "service": "http"
+        },
+        "enabled": true
+      },
+      {
+        "name": "Standard HTTPS Traffic",
+        "conditions": {
+          "id.resp_p": 443,
+          "proto": "tcp",
+          "service": "https"
+        },
+        "enabled": true
+      }
+    ]
+  },
+  "thresholds": {
+    "anomaly_score": 0.8,
+    "min_samples": 20,
+    "max_samples": 50000,
+    "isolation_forest": {
+      "n_estimators": 50,
+      "max_samples": "auto",
+      "contamination": 0.1
+    },
+    "one_class_svm": {
+      "kernel": "rbf",
+      "nu": 0.1
+    }
+  },
+  "host_thresholds": {
+    "session_duration": {
+      "default": 3600,
+      "per_host": {
+        "192.168.1.100": 1800,
+        "10.0.0.50": 7200
+      }
+    },
+    "data_transfer": {
+      "default": 1000000,
+      "per_host": {
+        "192.168.1.100": 500000,
+        "10.0.0.50": 2000000
+      }
+    },
+    "session_count": {
+      "default": 100,
+      "per_host": {
+        "192.168.1.100": 50,
+        "10.0.0.50": 200
+      }
+    }
+  },
+  "logging": {
+    "file": "anomaly_detection.log",
+    "level": "INFO",
+    "format": "%(asctime)s - %(levelname)s - %(message)s",
+    "max_size_mb": 100,
+    "backup_count": 5
+  },
+  "log_rotation": {
+    "enabled": true,
+    "max_file_size_mb": 100,
+    "backup_count": 5,
+    "rotation_interval_hours": 24,
+    "cleanup_old_files": true,
+    "max_days_to_keep": 30,
+    "output_formats": ["csv", "json"],
+    "compression": true
+  },
+  "admin_dashboard": {
+    "roles": {
+      "admin": {
+        "permissions": ["read", "write", "configure", "train_models", "manage_whitelist", "view_logs", "export_data"],
+        "can_modify_config": true,
+        "can_train_models": true,
+        "can_manage_users": true
+      },
+      "analyst": {
+        "permissions": ["read", "view_logs", "export_data"],
+        "can_modify_config": false,
+        "can_train_models": false,
+        "can_manage_users": false
+      }
+    },
+    "settings": {
+      "auto_retrain": true,
+      "retrain_interval_hours": 24,
+      "notification_email": "admin@company.com",
+      "dashboard_refresh_interval": 30,
+      "max_anomalies_display": 1000,
+      "enable_real_time_alerts": true
+    }
+  }
+} 

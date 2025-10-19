@@ -1,0 +1,1530 @@
+#!/usr/bin/env python3
+"""
+Live Anomaly Detection System
+============================
+
+This script monitors the /home/ubuntu/NSA/current folder for new Zeek logs
+and runs anomaly detection on them using the trained models.
+It includes file tracking to avoid reprocessing the same logs.
+
+Usage:
+    python3 live_anomaly_detector.py --current-dir /home/ubuntu/NSA/current --models-dir trained_models
+"""
+
+import os
+import sys
+import json
+import logging
+import pandas as pd
+import numpy as np
+from pathlib import Path
+from typing import List, Dict, Any, Optional, Tuple, Set
+import pickle
+import argparse
+import time
+import hashlib
+from datetime import datetime, timedelta
+import threading
+import gzip
+import re
+import yaml, sqlite3, ipaddress, hashlib
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('live_detection.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+class YAMLRulesEngine:
+    """
+    Lädt rules.yaml, wendet Row- und Builtin-Regeln pro Protokoll an und pflegt eine kleine SQLite-State-DB,
+    um Korrelationen/History-abhängige Use-Cases zu erkennen (DNS<->Conn, Reconnects, Ports, SSH-Versionen, SMTP-Fails).
+    """
+    def __init__(self, rules_path: str, state_db_path: str = "live_state.sqlite"):
+        with open(rules_path, "r", encoding="utf-8") as fh:
+            self.cfg = yaml.safe_load(fh) or {}
+        self.params = self.cfg.get("params", {})
+        self.rules  = self.cfg.get("rules", [])
+
+        self.local_cidrs = [ipaddress.ip_network(c, strict=False)
+                            for c in self.params.get("local_cidrs", [])]
+
+        self.db = sqlite3.connect(state_db_path)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")  # statt FULL
+        self.db.execute("PRAGMA temp_store=MEMORY")
+        self.db.execute("PRAGMA cache_size=-20000000")  # ~20 GB Cache
+        self.db.commit()
+        self._init_state()
+        
+    def _expand(o):
+        if isinstance(o, dict):
+            return {k: _expand(v) for k,v in o.items()}
+        if isinstance(o, list):
+            return [_expand(v) for v in o]
+        if isinstance(o, str):
+            m = re.fullmatch(r"\$\{params\.([A-Za-z0-9_]+)\}", o)
+            if m:
+                return self.params.get(m.group(1))
+        return o
+    
+    
+    # ---------- State-DB ----------
+    def _init_state(self):
+        cur = self.db.cursor()
+        # DNS answers: wer (orig_h) hat welche IP (answer_ip) aufgelöst, wann
+        cur.execute("""CREATE TABLE IF NOT EXISTS dns_answers(
+            orig_h TEXT, answer_ip TEXT, ts REAL
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_dns ON dns_answers(orig_h, answer_ip)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_dns_ts ON dns_answers(ts)")
+
+        # CONN used IPs: wer (orig_h) hat welche IP kontaktiert, wann, port
+        cur.execute("""CREATE TABLE IF NOT EXISTS conn_used(
+            orig_h TEXT, resp_ip TEXT, resp_p INTEGER, ts REAL
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_conn ON conn_used(orig_h, resp_ip)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_conn_ts ON conn_used(ts)")
+
+        # Reconnects/Multi-Ports (rolling window pro Paar)
+        cur.execute("""CREATE TABLE IF NOT EXISTS conn_pairs(
+            orig_h TEXT, resp_h TEXT, resp_p INTEGER, ts REAL
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_pairs ON conn_pairs(orig_h, resp_h)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_pairs_ts ON conn_pairs(ts)")
+
+        # SSH Versionen
+        cur.execute("""CREATE TABLE IF NOT EXISTS ssh_versions(
+            host TEXT, peer TEXT, version TEXT, first_seen REAL, last_seen REAL
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_ssh ON ssh_versions(host, peer)")
+
+        # SMTP Fails (rolling counts)
+        cur.execute("""CREATE TABLE IF NOT EXISTS smtp_fails(
+            orig_h TEXT, resp_h TEXT, ts REAL
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_smtp ON smtp_fails(orig_h, resp_h)")
+        # Alerts (persistente Alarme)
+        cur.execute("""CREATE TABLE IF NOT EXISTS alerts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL,
+            protocol TEXT,
+            rule_id TEXT,
+            severity TEXT,
+            orig_h TEXT, resp_h TEXT, resp_p INTEGER,
+            extra_json TEXT,
+            is_whitelisted INTEGER DEFAULT 0,
+            source TEXT              -- 'training' oder 'live'
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_alerts_rule ON alerts(rule_id, ts)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_alerts_pair ON alerts(orig_h, resp_h, resp_p)")
+
+        # Rule-Statistik (pro Tag für Auto-Whitelist)
+        cur.execute("""CREATE TABLE IF NOT EXISTS rule_stats(
+            rule_id TEXT, scope TEXT, wkey TEXT, day TEXT, hits INTEGER,
+            PRIMARY KEY(rule_id, scope, wkey, day)
+        )""")
+
+        # Whitelist
+        cur.execute("""CREATE TABLE IF NOT EXISTS rule_whitelist(
+            rule_id TEXT, scope TEXT, wkey TEXT,
+            created_ts REAL, expires_ts REAL, hits INTEGER,
+            PRIMARY KEY(rule_id, scope, wkey)
+        )""")
+        
+        # TLS Seen: (orig_h, resp_h, resp_p, ts)
+        cur.execute("""CREATE TABLE IF NOT EXISTS tls_seen(
+            orig_h TEXT, resp_h TEXT, resp_p INTEGER, ts REAL
+        )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_tls_pair  ON tls_seen(orig_h, resp_h)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_tls_ts    ON tls_seen(ts)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_tls_port  ON tls_seen(resp_p)")
+        
+        cur.execute("""CREATE TABLE IF NOT EXISTS seen_pairs(
+          orig_h TEXT, resp_h TEXT, resp_p INTEGER, proto TEXT, first_seen REAL,
+          PRIMARY KEY(orig_h, resp_h, resp_p, proto)
+        )""")
+
+        self.db.commit()
+
+    # ---------- Helpers ----------
+    @staticmethod
+    def _now_ts():
+        return datetime.utcnow().timestamp()
+
+    def _insert_alert(self, protocol, rule_id, severity, orig_h, resp_h, resp_p, source, ts_value=None, is_whitelisted=0):
+        now = ts_value if ts_value is not None else self._now_ts()
+        cur = self.db.cursor()
+        cur.execute("""INSERT INTO alerts(ts, protocol, rule_id, severity, orig_h, resp_h, resp_p, extra_json, is_whitelisted, source)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (now, protocol, rule_id, severity, orig_h, resp_h, resp_p, None, is_whitelisted, source))
+        self.db.commit()
+
+    @staticmethod
+    def _is_ip(s: str) -> bool:
+        try:
+            ipaddress.ip_address(s)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_private_ip(s: str) -> bool:
+        try:
+            return ipaddress.ip_address(s).is_private
+        except Exception:
+            return False
+
+    def _in_local_cidrs(self, ip: str) -> bool:
+        try:
+            ip_obj = ipaddress.ip_address(ip)
+        except Exception:
+            return False
+        return any(ip_obj in net for net in self.local_cidrs)
+
+    @staticmethod
+    def _entropy(txt: str) -> float:
+        if not txt:
+            return 0.0
+        b = bytearray(str(txt)[:4096].encode("utf-8", errors="ignore"))
+        if not b:
+            return 0.0
+        import numpy as np
+        hist = np.bincount(np.frombuffer(b, dtype=np.uint8), minlength=256).astype("float64")
+        p = hist / hist.sum()
+        nz = p[p > 0]
+        return float(-(nz * np.log2(nz)).sum())
+        
+    def _update_state_conn(self, df: pd.DataFrame) -> None:
+        if df is None or df.empty:
+            return
+
+        src = getattr(self, "_current_source", "live")
+
+        # Spalten holen
+        oh = df.get("id.orig_h"); rh = df.get("id.resp_h")
+        rp = pd.to_numeric(df.get("id.resp_p", df.get("resp_p", None)), errors="coerce")
+        pr = df.get("proto")
+        ts = pd.to_numeric(df.get("ts", None), errors="coerce")
+
+        if oh is None or rh is None or pr is None:
+            return
+
+        # Grundmaske
+        mask = oh.notna() & rh.notna()
+        if "first_seen_only_local_orig" in self.params and self.params.get("first_seen_only_local_orig", True):
+            mask &= oh.astype(str).apply(self._in_local_cidrs)
+
+        # Optionales Sampling NUR im TRAINING (entlastet Auto-Whitelist-Aufbau)
+        if src == "training":
+            rate = float(self.params.get("first_seen_train_sample", 1.0))
+            if 0.0 < rate < 1.0:
+                # zufällig ~rate der Zeilen behalten
+                keep = np.random.random(mask.sum()) < rate
+                tmp_mask = mask.copy()
+                tmp_mask.loc[mask] = keep
+                mask = tmp_mask
+
+        if not mask.any():
+            return
+
+        sub = pd.DataFrame({
+            "orig_h": oh.astype(str),
+            "resp_h": rh.astype(str),
+            "resp_p": rp.fillna(-1).astype(int),
+            "proto":  pr.astype(str).str.lower(),
+            "ts":     ts.fillna(self._now_ts())
+        })[mask]
+
+        if sub.empty:
+            return
+
+        cur = self.db.cursor()
+
+        # Batch-Insert: FIRST SEEN (Primary Key auf (orig_h,resp_h,resp_p,proto))
+        rows = list(sub[["orig_h","resp_h","resp_p","proto","ts"]].itertuples(index=False, name=None))
+        cur.executemany(
+            "INSERT OR IGNORE INTO seen_pairs(orig_h, resp_h, resp_p, proto, first_seen) VALUES (?,?,?,?,?)",
+            rows
+        )
+
+        # Nur im LIVE-Modus eventuell Alerts erzeugen:
+        # Für Speed im Training NICHT notwendig – du wolltest ja nur live alarmieren.
+        if src == "live":
+            # Neue Paare seit diesem Batch identifizieren:
+            # Wir nehmen die *nicht vorhandenen* vor dem Insert.
+            # Effizient: Vorab Keys ermitteln und vorhandene abfragen (chunked).
+            keys = list(sub[["orig_h","resp_h","resp_p","proto"]].drop_duplicates().itertuples(index=False, name=None))
+            existing = set()
+            for i in range(0, len(keys), 900):
+                chunk = keys[i:i+900]
+                q = " OR ".join(["(orig_h=? AND resp_h=? AND resp_p=? AND proto=?)"] * len(chunk))
+                params = [v for t in chunk for v in t]
+                cur.execute(f"SELECT orig_h,resp_h,resp_p,proto FROM seen_pairs WHERE {q}", params)
+                for r in cur.fetchall():
+                    existing.add(tuple(r))
+
+            new_keys = [t for t in keys if t not in existing]
+            if new_keys:
+                # Alert pro *Key* (einmal), ts = minimaler ts des Batches für das Key
+                sub_min_ts = sub.groupby(["orig_h","resp_h","resp_p","proto"])["ts"].min()
+                for (o,r,p,proto) in new_keys:
+                    t = float(sub_min_ts.loc[(o,r,p,proto)])
+                    self._insert_alert(protocol="conn", rule_id="first_seen_pair", severity="low",
+                                       orig_h=o, resp_h=r, resp_p=p, source="live", ts_value=t, is_whitelisted=0)
+
+        self.db.commit()
+    
+    def _whitelist_key(self, rule: dict, row: pd.Series) -> tuple[str, str, str]:
+        rid = rule.get("id", rule.get("name", "rule"))
+        scope = (rule.get("whitelist_scope") or "pair").lower()
+
+        def val(name): return str(row.get(name, "") or "")
+
+        if scope == "pair":
+            wkey = f"{val('id.orig_h')}->{val('id.resp_h')}|{val('id.resp_p')}"
+        elif scope == "orig":
+            wkey = val("id.orig_h")
+        elif scope == "resp":
+            wkey = val("id.resp_h")
+        elif scope == "port":
+            wkey = val("id.resp_p") or val("resp_p")
+        elif scope == "proto":
+            wkey = val("proto")
+        elif scope == "global":
+            wkey = "*"
+        # --- neue kombinierte scopes ---
+        elif scope == "resp_proto":
+            wkey = f"{val('id.resp_h')}|{val('proto')}"
+        elif scope == "orig_proto":
+            wkey = f"{val('id.orig_h')}|{val('proto')}"
+        elif scope == "pair_proto":
+            wkey = f"{val('id.orig_h')}->{val('id.resp_h')}|{val('id.resp_p')}|{val('proto')}"
+        elif scope == "port_proto":
+            wkey = f"{val('id.resp_p')}|{val('proto')}"
+        else:
+            wkey = f"{val('id.orig_h')}->{val('id.resp_h')}|{val('id.resp_p')}"  # fallback
+        return rid, scope, wkey
+
+    def _persist_alerts(self, protocol: str, hits: pd.DataFrame, rule_lookup: dict, source: str):
+        if hits is None or hits.empty:
+            return
+        cur = self.db.cursor()
+        now = self._now_ts()
+        day = datetime.utcfromtimestamp(now).strftime("%Y-%m-%d")
+
+        # Einträge speichern + Stats zählen
+        for i, row in hits.iterrows():
+            rid = row.get("rule", "rule")
+            rule = rule_lookup.get(rid, {})
+            severity = rule.get("severity", "low")
+            orig_h = str(row.get("id.orig_h", row.get("orig_h", "")) or "")
+            resp_h = str(row.get("id.resp_h", row.get("resp_h", "")) or "")
+            resp_p = row.get("id.resp_p", row.get("resp_p", None))
+            resp_p = int(resp_p) if pd.notna(resp_p) else None
+
+            # WL-Key
+            r_id, scope, wkey = self._whitelist_key(rule, row)
+            # ist whitelisted?
+            cur.execute("""SELECT 1 FROM rule_whitelist
+                           WHERE rule_id=? AND scope=? AND wkey=? AND expires_ts>=? LIMIT 1""",
+                        (r_id, scope, wkey, now))
+            is_wl = 1 if (cur.fetchone() is not None) else 0
+
+            # Alert speichern
+            cur.execute("""INSERT INTO alerts(ts, protocol, rule_id, severity, orig_h, resp_h, resp_p, extra_json, is_whitelisted, source)
+                           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                        (now, protocol, rid, severity, orig_h, resp_h, resp_p, None, is_wl, source))
+
+            # Stats hochzählen (für Auto-WL nur im Training relevant)
+            if source == "training":
+                cur.execute("""INSERT INTO rule_stats(rule_id, scope, wkey, day, hits)
+                               VALUES (?,?,?,?,1) 
+                               ON CONFLICT(rule_id, scope, wkey, day) DO UPDATE SET hits=rule_stats.hits+1""",
+                            (r_id, scope, wkey, day))
+        self.db.commit()
+
+        # Auto-Whitelist befördern (nur Training)
+        if source == "training" and self.params.get("whitelist", {}).get("enable_auto", True):
+            self._promote_whitelist(rule_lookup)
+
+    def builtin_conn443_without_tlslog(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        conn: Verbindungen auf Port 443, für die im Zeitfenster +/- W Sekunden
+        KEIN passender tls.log-Eintrag (selbes A->B, Port 443) existiert.
+        """
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        p = pd.to_numeric(df.get("id.resp_p", df.get("resp_p", None)), errors="coerce").fillna(-1).astype(int)
+        mask_443 = (p == 443)
+
+        # optional: nur TCP (reduziert Noise)
+        proto = df.get("proto")
+        if proto is not None:
+            mask_443 = mask_443 & proto.astype(str).str.lower().eq("tcp")
+
+        if "ts" in df.columns:
+            ts = pd.to_numeric(df["ts"], errors="coerce")
+        else:
+            # ohne Zeitstempel keine saubere Korrelation
+            return pd.DataFrame()
+
+        oh = df.get("id.orig_h"); rh = df.get("id.resp_h")
+        if oh is None or rh is None:
+            return pd.DataFrame()
+
+        sub = df[mask_443 & ts.notna()].copy()
+        if sub.empty:
+            return pd.DataFrame()
+
+        window_s = int(self.params.get("tls_correlation_window_seconds", 120))
+        tmin = float(sub["ts"].min()) - window_s
+        tmax = float(sub["ts"].max()) + window_s
+
+        cur = self.db.cursor()
+        # hole alle TLS-Hits im Fenster (nur Port 443)
+        cur.execute("""SELECT orig_h, resp_h, ts FROM tls_seen
+                       WHERE resp_p=443 AND ts BETWEEN ? AND ?""", (tmin, tmax))
+        rows = cur.fetchall()
+
+        # map: (orig_h, resp_h) -> sortierte Liste der TLS-Zeitstempel
+        from collections import defaultdict
+        tls_map = defaultdict(list)
+        for o, r, t in rows:
+            tls_map[(str(o), str(r))].append(float(t))
+        for k in tls_map:
+            tls_map[k].sort()
+
+        # check pro conn-Zeile, ob TLS-Zeit in +/- window existiert
+        need_idx = []
+        for i in sub.index:
+            o = str(oh.loc[i]); r = str(rh.loc[i]); t = float(ts.loc[i])
+            lst = tls_map.get((o, r), [])
+            # binäre Suche (oder lineares scan bei kurzer Liste)
+            found = False
+            # kleine Optimierung: frühes Abbrechen
+            for tt in lst:
+                if tt < t - window_s:  # noch zu früh
+                    continue
+                if tt > t + window_s:  # zu spät
+                    break
+                found = True
+                break
+            if not found:
+                need_idx.append(i)
+
+        if not need_idx:
+            return pd.DataFrame()
+
+        hits = sub.loc[need_idx].copy()
+        hits["rule"] = "non_ssl_443_no_tlslog"
+        return hits
+
+
+    def _promote_whitelist(self, rule_lookup: dict):
+        wl = self.params.get("whitelist", {})
+        need_hits = int(wl.get("promote_after_hits", 50))
+        need_days = int(wl.get("promote_min_days", 5))
+        ttl_days  = int(wl.get("ttl_days", 30))
+        now = self._now_ts()
+        cutoff = (datetime.utcfromtimestamp(now) - timedelta(days=365)).strftime("%Y-%m-%d")  # 1 Jahr Stats
+
+        cur = self.db.cursor()
+        # Kandidaten mit genügend Tagen & Hits
+        cur.execute("""
+          SELECT rule_id, scope, wkey, COUNT(*) AS dcount, SUM(hits) AS total
+          FROM rule_stats
+          WHERE day >= ?
+          GROUP BY rule_id, scope, wkey
+          HAVING dcount >= ? AND total >= ?
+        """, (cutoff, need_days, need_hits))
+
+        rows = cur.fetchall()
+        for rule_id, scope, wkey, dcount, total in rows:
+            # bereits whitelisted?
+            cur.execute("""SELECT expires_ts FROM rule_whitelist WHERE rule_id=? AND scope=? AND wkey=?""",
+                        (rule_id, scope, wkey))
+            r = cur.fetchone()
+            exp = self._now_ts() + ttl_days*86400
+            if r is None:
+                cur.execute("""INSERT INTO rule_whitelist(rule_id, scope, wkey, created_ts, expires_ts, hits)
+                               VALUES (?,?,?,?,?,?)""",
+                            (rule_id, scope, wkey, now, exp, total))
+            else:
+                # verlängern
+                cur.execute("""UPDATE rule_whitelist SET expires_ts=?, hits=hits+?
+                               WHERE rule_id=? AND scope=? AND wkey=?""",
+                            (exp, total, rule_id, scope, wkey))
+        self.db.commit()
+        
+    def _apply_whitelist(self, protocol: str, hits: pd.DataFrame) -> pd.DataFrame:
+        if hits is None or hits.empty:
+            return hits
+        if not self.params.get("alerts", {}).get("suppress_whitelisted", True):
+            return hits
+
+        cur = self.db.cursor()
+        now = self._now_ts()
+        keep_idx = []
+        for i, row in hits.iterrows():
+            rid = row.get("rule", "rule")
+            # Rule-Lookup
+            rule = next((r for r in self.rules if (r.get("id")==rid or r.get("name")==rid)), {})
+            r_id, scope, wkey = self._whitelist_key(rule, row)
+            cur.execute("""SELECT 1 FROM rule_whitelist 
+                           WHERE rule_id=? AND scope=? AND wkey=? AND expires_ts>=? LIMIT 1""",
+                        (r_id, scope, wkey, now))
+            is_wl = (cur.fetchone() is not None)
+            if not is_wl:
+                keep_idx.append(i)
+        return hits.loc[keep_idx]
+
+    # ---------- State updaters (pro DF/Protokoll) ----------
+    def update_state(self, protocol: str, df: pd.DataFrame):
+        if df is None or df.empty:
+            return
+        tnow = self._now_ts()
+        cur = self.db.cursor()
+
+        if protocol == "dns":
+            # answers: IPs pro orig_h ablegen (nur A/AAAA; TXT separat für Entropie-Regel)
+            orig = df.get("id.orig_h")
+            ans  = df.get("answers")
+            qtype= df.get("qtype_name")
+            if orig is not None and ans is not None:
+                # jede IP aus answers (kommagetrennt) ablegen
+                rows = []
+                for i, a in ans.fillna("").items():
+                    ips = [x.strip() for x in str(a).split(",") if x and x.strip() != "-"]
+                    for ip in ips:
+                        if self._is_ip(ip):
+                            rows.append((str(orig.iloc[i]), ip, tnow))
+                if rows:
+                    cur.executemany("INSERT INTO dns_answers(orig_h, answer_ip, ts) VALUES (?,?,?)", rows)
+
+        elif protocol == "conn":
+            self._update_state_conn(df)
+
+        elif protocol == "ssh":
+            # ssh.version (falls vorhanden)
+            h = df.get("id.orig_h"); p = df.get("id.resp_h"); ver = df.get("version")
+            if h is not None and p is not None and ver is not None:
+                rows = []
+                for i in df.index:
+                    v = str(ver.iloc[i]) if pd.notna(ver.iloc[i]) else ""
+                    if v:
+                        rows.append((str(h.iloc[i]), str(p.iloc[i]), v, self._now_ts(), self._now_ts()))
+                if rows:
+                    # upsert (einfach)
+                    for (host, peer, v, fs, ls) in rows:
+                        cur.execute("""SELECT version FROM ssh_versions WHERE host=? AND peer=?""", (host, peer))
+                        r = cur.fetchone()
+                        if r is None:
+                            cur.execute("""INSERT INTO ssh_versions(host, peer, version, first_seen, last_seen)
+                                           VALUES (?,?,?,?,?)""", (host, peer, v, fs, ls))
+                        elif r[0] != v:
+                            cur.execute("""UPDATE ssh_versions SET version=?, last_seen=? WHERE host=? AND peer=?""",
+                                        (v, ls, host, peer))
+
+        elif protocol == "smtp":
+            # Fehlversuche sammeln (reply_code 5xx, auth_success==False)
+            rc = df.get("reply_code"); ok = df.get("auth_success")
+            o  = df.get("id.orig_h"); r = df.get("id.resp_h")
+            rows=[]
+            for i in df.index:
+                fail = False
+                if rc is not None and pd.notna(rc.iloc[i]) and str(rc.iloc[i]).startswith("5"):
+                    fail = True
+                if ok is not None and str(ok.iloc[i]).lower() in ("f","false","0"):
+                    fail = True
+                if fail and o is not None and r is not None:
+                    rows.append((str(o.iloc[i]), str(r.iloc[i]), tnow))
+            if rows:
+                cur.executemany("INSERT INTO smtp_fails(orig_h, resp_h, ts) VALUES (?,?,?)", rows)
+                
+        elif protocol in ("tls", "ssl"):
+            oh = df.get("id.orig_h"); rh = df.get("id.resp_h")
+            rp = pd.to_numeric(df.get("id.resp_p", df.get("resp_p", None)), errors="coerce")
+            ts = pd.to_numeric(df.get("ts", None), errors="coerce")
+            rows = []
+            for i in df.index:
+                o = str(oh.iloc[i]) if oh is not None and pd.notna(oh.iloc[i]) else ""
+                r = str(rh.iloc[i]) if rh is not None and pd.notna(rh.iloc[i]) else ""
+                if not (o and r):
+                    continue
+                port = int(rp.iloc[i]) if rp is not None and pd.notna(rp.iloc[i]) else -1
+                t    = float(ts.iloc[i]) if ts is not None and pd.notna(ts.iloc[i]) else self._now_ts()
+                rows.append((o, r, port, t))
+            if rows:
+                cur.executemany("INSERT INTO tls_seen(orig_h, resp_h, resp_p, ts) VALUES (?,?,?,?)", rows)
+
+        self.db.commit()
+
+        # State-Window Trimmen (optional)
+        hours = int(self.params.get("state_window_hours", 48))
+        cutoff = self._now_ts() - hours*3600
+        cur.execute("DELETE FROM dns_answers WHERE ts < ?", (cutoff,))
+        cur.execute("DELETE FROM conn_used  WHERE ts < ?", (cutoff,))
+        cur.execute("DELETE FROM conn_pairs WHERE ts < ?", (cutoff,))
+        cur.execute("DELETE FROM smtp_fails WHERE ts < ?", (cutoff,))
+        cur.execute("DELETE FROM tls_seen WHERE ts < ?", (cutoff,))
+
+        self.db.commit()
+
+    # ---------- Builtins (stateful detections) ----------
+    def builtin_no_dns_resolution(self, df: pd.DataFrame) -> pd.DataFrame:
+        """conn: IP-Ziel ohne vorherige DNS-Resolution durch selben Client (innerhalb Window)"""
+        if df is None or df.empty: return pd.DataFrame()
+        o = df.get("id.orig_h"); r = df.get("id.resp_h")
+        mask = []
+        cur = self.db.cursor()
+        hours = int(self.params.get("dns_window_hours", 24))
+        cutoff = self._now_ts() - hours*3600
+        for i in df.index:
+            orig = str(o.iloc[i]) if o is not None and pd.notna(o.iloc[i]) else ""
+            rip  = str(r.iloc[i]) if r is not None and pd.notna(r.iloc[i]) else ""
+            if not (orig and rip and self._is_ip(rip)):
+                mask.append(False); continue
+            cur.execute("""SELECT 1 FROM dns_answers WHERE orig_h=? AND answer_ip=? AND ts>=? LIMIT 1""",
+                        (orig, rip, cutoff))
+            have = cur.fetchone() is not None
+            mask.append(not have)
+        m = df[pd.Series(mask, index=df.index)]
+        if not m.empty: m = m.copy(); m["rule"] = "no_dns_resolution"
+        return m
+
+    def builtin_dns_never_used(self) -> pd.DataFrame:
+        """DNS zu IPs, die (im Window) nie genutzt wurden -> Alarm aus State (keine Zeilenbasis)"""
+        cur = self.db.cursor()
+        hours = int(self.params.get("dns_unused_hours", 24))
+        cutoff = self._now_ts() - hours*3600
+        # Alle DNS-Antworten, die älter als cutoff sind …
+        cur.execute("""SELECT orig_h, answer_ip, MIN(ts) FROM dns_answers GROUP BY orig_h, answer_ip""")
+        rows = cur.fetchall()
+        alerts = []
+        for (orig, ip, first_ts) in rows:
+            if first_ts >= cutoff:  # noch zu frisch
+                continue
+            cur.execute("""SELECT 1 FROM conn_used WHERE orig_h=? AND resp_ip=? AND ts>=? LIMIT 1""",
+                        (orig, ip, first_ts))
+            used = cur.fetchone() is not None
+            if not used:
+                alerts.append({"id.orig_h": orig, "unused_ip": ip, "first_seen": first_ts, "rule": "dns_never_used"})
+        return pd.DataFrame(alerts)
+
+    def builtin_multi_reconnects(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Viele Verbindungen A->B in kurzem Fenster (verbindungsversuchartig)"""
+        if df is None or df.empty: return pd.DataFrame()
+        thr = int(self.params.get("reconnect_threshold", 20))
+        o = df.get("id.orig_h"); r = df.get("id.resp_h")
+        if o is None or r is None: return pd.DataFrame()
+        g = df.groupby([o, r]).size().reset_index(name="count")
+        hits = g[g["count"] >= thr]
+        if hits.empty: return pd.DataFrame()
+        hits = hits.copy()
+        hits.loc[:, "rule"] = "multiple_reconnections"
+        hits = hits.rename(columns={"id.orig_h": "orig_h", "id.resp_h": "resp_h"})
+        return hits
+
+    def builtin_multi_ports(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Viele unterschiedliche Ports zu gleichem Ziel (Port-Sweep)"""
+        if df is None or df.empty: return pd.DataFrame()
+        thr = int(self.params.get("multi_ports_threshold", 10))
+        o = df.get("id.orig_h"); r = df.get("id.resp_h")
+        p = pd.to_numeric(df.get("id.resp_p", df.get("resp_p", None)), errors="coerce")
+        if o is None or r is None or p is None: return pd.DataFrame()
+        g = df.assign(resp_p=p.fillna(-1).astype(int)).groupby([o, r]).agg(dist_ports=("resp_p","nunique")).reset_index()
+        hits = g[g["dist_ports"] >= thr]
+        if hits.empty: return pd.DataFrame()
+        hits = hits.copy()  # View -> echtes DF
+        hits.loc[:, "rule"] = "connection_to_multiple_ports"
+        hits = hits.rename(columns={"id.orig_h": "orig_h", "id.resp_h": "resp_h"})
+        return hits
+
+    def builtin_smtp_bruteforce(self) -> pd.DataFrame:
+        cur = self.db.cursor()
+        thr = int(self.params.get("smtp_bruteforce_threshold", 20))
+        hours = int(self.params.get("smtp_window_hours", 1))
+        cutoff = self._now_ts() - hours*3600
+        cur.execute("""SELECT orig_h, resp_h, COUNT(*) FROM smtp_fails WHERE ts>=? GROUP BY orig_h, resp_h""",
+                    (cutoff,))
+        out=[]
+        for o,r,c in cur.fetchall():
+            if c >= thr:
+                out.append({"orig_h": o, "resp_h": r, "fails": c, "rule": "smtp_bruteforce"})
+        return pd.DataFrame(out)
+
+    def builtin_ssh_version_change(self, df: pd.DataFrame) -> pd.DataFrame:
+        if df is None or df.empty: return pd.DataFrame()
+        h = df.get("id.orig_h"); p = df.get("id.resp_h"); v = df.get("version")
+        if h is None or p is None or v is None: return pd.DataFrame()
+        cur = self.db.cursor()
+        alerts=[]
+        for i in df.index:
+            host, peer, ver = str(h.iloc[i]), str(p.iloc[i]), str(v.iloc[i])
+            if not ver: continue
+            cur.execute("""SELECT version FROM ssh_versions WHERE host=? AND peer=?""", (host, peer))
+            row = cur.fetchone()
+            if row and row[0] != ver:
+                alerts.append({"orig_h": host, "resp_h": peer, "old_version": row[0], "new_version": ver,
+                               "rule": "multiple_ssh_versions"})
+        return pd.DataFrame(alerts)
+
+    # ---------- Row-rule Evaluator ----------
+    def _eval_condition(self, series: pd.Series, op: str, value):
+        op = (op or "").lower()
+        if op in ("==","eq"):    return series.astype(str) == str(value)
+        if op in ("!=","ne"):    return series.astype(str) != str(value)
+        if op in (">",):         return pd.to_numeric(series, errors="coerce") >  float(value)
+        if op in (">=",):        return pd.to_numeric(series, errors="coerce") >= float(value)
+        if op in ("<",):         return pd.to_numeric(series, errors="coerce") <  float(value)
+        if op in ("<=",):        return pd.to_numeric(series, errors="coerce") <= float(value)
+        if op == "in":           return series.astype(str).isin(list(value))
+        if op == "not_in":       return ~series.astype(str).isin(list(value))
+        if op == "regex":        return series.astype(str).str.contains(re.compile(str(value)), na=False)
+        if op == "contains":     return series.astype(str).str.contains(str(value), case=True,  na=False)
+        if op == "icontains":    return series.astype(str).str.contains(str(value), case=False, na=False)
+        if op == "startswith":   return series.astype(str).str.startswith(str(value), na=False)
+        if op == "endswith":     return series.astype(str).str.endswith(str(value),  na=False)
+        if op == "is_private_ip":return series.astype(str).apply(self._is_private_ip)
+        if op == "not_private_ip":return ~series.astype(str).apply(self._is_private_ip)
+        if op == "in_cidrs":     return series.astype(str).apply(lambda ip: any(ipaddress.ip_address(ip) in n for n in self.local_cidrs) if self._is_ip(ip) else False)
+        if op == "entropy_gt":   return series.astype(str).apply(self._entropy) > float(value)
+        
+        if op == "not_in":           return ~series.astype(str).isin(list(value))
+        if op == "not_regex":        return ~series.astype(str).str.contains(re.compile(str(value)), na=False)
+        if op == "not_contains":     return ~series.astype(str).str.contains(str(value), case=True,  na=False)
+        if op == "not_icontains":    return ~series.astype(str).str.contains(str(value), case=False, na=False)
+        return pd.Series(False, index=series.index)
+
+    def apply_row_rules(self, protocol: str, df: pd.DataFrame) -> pd.DataFrame:
+        hits = []
+        for rule in self.rules:
+            if not rule.get("enabled", True): 
+                continue
+            if "type" in rule and rule["type"] != "row":
+                continue
+            protos = [p.lower() for p in rule.get("protocols", [])]
+            if protocol.lower() not in protos:
+                continue
+            where = rule.get("where", [])
+            if not where: 
+                continue
+            mask = pd.Series(True, index=df.index)
+            for cond in where:
+                col = cond["col"]
+                if col not in df.columns:
+                    mask &= False; break
+                mask &= self._eval_condition(df[col], cond.get("op","=="), cond.get("value"))
+            if mask.any():
+                m = df[mask].copy()
+                m["rule"] = rule.get("id", rule.get("name","rule"))
+                hits.append(m)
+        return pd.concat(hits, ignore_index=True) if hits else pd.DataFrame()
+
+    # ---------- Builtin dispatcher ----------
+    def apply_builtin_rules(self, protocol: str, df: pd.DataFrame) -> pd.DataFrame:
+        out = []
+        for rule in self.rules:
+            if not rule.get("enabled", True):
+                continue
+            if rule.get("type") != "builtin":
+                continue
+            protos = [p.lower() for p in rule.get("protocols", [])]
+            if protocol.lower() not in protos and rule.get("protocols") != ["*"]:
+                continue
+            name = rule.get("name")
+            if name == "no_dns_resolution" and protocol == "conn":
+                m = self.builtin_no_dns_resolution(df)
+            elif name == "dns_never_used" and protocol in ("conn","dns"):
+                m = self.builtin_dns_never_used()
+            elif name == "multiple_reconnections" and protocol == "conn":
+                m = self.builtin_multi_reconnects(df)
+            elif name == "connection_to_multiple_ports" and protocol == "conn":
+                m = self.builtin_multi_ports(df)
+            elif name == "smtp_bruteforce" and protocol in ("smtp","conn"):
+                m = self.builtin_smtp_bruteforce()
+            elif name == "multiple_ssh_versions" and protocol == "ssh":
+                m = self.builtin_ssh_version_change(df)
+            elif name == "non_ssl_443_no_tlslog" and protocol == "conn":
+                m = self.builtin_conn443_without_tlslog(df)
+
+            else:
+                m = pd.DataFrame()
+            if not m.empty:
+                m["rule"] = rule.get("id", name)
+                out.append(m)
+        return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+
+    # ---------- Main entry: pro Datei/DF ----------
+    def process(self, protocol: str, df: pd.DataFrame, source: str = "live") -> pd.DataFrame:
+        """
+        Führt Row- und Builtin-Regeln aus, filtert via Whitelist, persistiert Alerts.
+        Gibt immer ein DataFrame zurück (evtl. leer).
+        """
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        # State aktualisieren (z. B. tls_seen, seen_pairs, counters, ...)
+        try:
+            self._current_source = source
+            self.update_state(protocol, df)
+        finally:
+            self._current_source = None
+
+        # Einzelne Regelklassen ausführen (müssen DataFrames oder None liefern)
+        try:
+            row_hits = self.apply_row_rules(protocol, df)
+        except Exception:
+            row_hits = None
+            # optional: logger.exception("[RULES] row rules failed")
+
+        try:
+            bi_hits = self.apply_builtin_rules(protocol, df)
+        except Exception:
+            bi_hits = None
+            # optional: logger.exception("[RULES] builtin rules failed")
+
+        # Robust konkaten – nur nicht-leere DFs
+        parts = []
+        for h in (row_hits, bi_hits):
+            if isinstance(h, pd.DataFrame) and not h.empty:
+                parts.append(h)
+
+        if not parts:
+            return pd.DataFrame()
+
+        hits = pd.concat(parts, ignore_index=True)
+
+        # Minimal-Spalten absichern
+        for col in ("protocol", "rule", "severity"):
+            if col not in hits.columns:
+                hits[col] = None
+        hits["protocol"] = hits["protocol"].fillna(protocol)
+
+        # Whitelist anwenden (ohne Fehler, selbst wenn leer)
+        try:
+            hits = self._apply_whitelist(protocol, hits)
+        except Exception:
+            # falls Whitelist schiefgeht: lieber Alerts nicht verlieren
+            # optional: logger.exception("[RULES] whitelist application failed")
+            pass
+
+        # Alerts persistieren (nur wenn nach Whitelist noch was übrig ist)
+        if hits is not None and isinstance(hits, pd.DataFrame) and not hits.empty:
+            try:
+                self._persist_alerts(protocol, hits, source)
+            except Exception:
+                # optional: logger.exception("[RULES] alert persist failed")
+                pass
+            return hits
+
+        return pd.DataFrame()
+
+
+
+
+class FileTracker:
+    """
+    Tracks processed lines in files to avoid reprocessing.
+    Uses line position tracking for continuously appended files.
+    """
+    
+    def __init__(self, tracker_file: str = "processed_files.json"):
+        self.tracker_file = tracker_file
+        self.processed_files = self._load_tracker()
+    
+    def _load_tracker(self) -> Dict[str, Any]:
+        """Load the file tracker from disk."""
+        if os.path.exists(self.tracker_file):
+            try:
+                with open(self.tracker_file, 'r') as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.error(f"Error loading tracker: {e}")
+        return {"file_positions": {}, "last_check": None}
+    
+    def _save_tracker(self):
+        """Save the file tracker to disk."""
+        try:
+            with open(self.tracker_file, 'w') as f:
+                json.dump(self.processed_files, f, indent=2)
+        except Exception as e:
+            logger.error(f"Error saving tracker: {e}")
+    
+    def get_last_position(self, file_path: str) -> int:
+        """Get the last processed line position for a file."""
+        return self.processed_files.get("file_positions", {}).get(file_path, 0)
+    
+    def update_position(self, file_path: str, new_position: int):
+        """Update the last processed line position for a file."""
+        if "file_positions" not in self.processed_files:
+            self.processed_files["file_positions"] = {}
+        self.processed_files["file_positions"][file_path] = new_position
+        self._save_tracker()
+
+class LiveAnomalyDetector:
+    """
+    Live anomaly detection system that monitors for new logs and processes them.
+    """
+    
+    def __init__(self, current_dir: str, models_dir: str):
+        """Initialize the live detector."""
+        self.current_dir = Path(current_dir)
+        self.models_dir = Path(models_dir)
+        self.file_tracker = FileTracker()
+        self.models = {}
+        self.scalers = {}
+        self.feature_columns = {}
+        self.load_models()
+        self.rules_engine = YAMLRulesEngine(rules_path=args.rules, state_db_path=args.state_db)
+    def load_models(self):
+        """Load all trained models."""
+        logger.info("📖 Loading trained models...")
+        
+        model_files = list(self.models_dir.glob('*_models.pkl'))
+        if not model_files:
+            logger.error("❌ No trained models found!")
+            return
+        
+        for model_file in model_files:
+            try:
+                with open(model_file, 'rb') as f:
+                    model_data = pickle.load(f)
+                
+                protocol = model_data['protocol']
+                self.models[protocol] = {
+                    'isolation_forest': model_data['isolation_forest'],
+                    'one_class_svm': model_data['one_class_svm'],
+                    'scaler': model_data['scaler'],
+                    'feature_columns': model_data['feature_columns'],
+                    'training_samples': model_data['training_samples']
+                }
+                
+                logger.info(f"✅ Loaded model for {protocol} ({model_data['training_samples']} training samples)")
+                
+            except Exception as e:
+                logger.error(f"❌ Error loading model {model_file}: {e}")
+        
+        logger.info(f"📊 Loaded {len(self.models)} models")
+    
+    def read_zeek_log_incremental(self, log_file_path: Path) -> pd.DataFrame:
+        """
+        Read only new lines from a Zeek log file and return a DataFrame.
+        Uses line position tracking to avoid re-reading already processed lines.
+        """
+        try:
+            file_path_str = str(log_file_path)
+            last_position = self.file_tracker.get_last_position(file_path_str)
+            
+            # Get current file size
+            current_size = log_file_path.stat().st_size
+            
+            # If file is smaller than last position, it might have been rotated
+            if current_size < last_position:
+                logger.info(f"📄 File {log_file_path.name} appears to have been rotated, resetting position")
+                last_position = 0
+            
+            # If no new content, return empty DataFrame
+            if current_size <= last_position:
+                return pd.DataFrame()
+            
+            # Read only new lines
+            new_lines = []
+            header_line = ""
+            
+            with open(log_file_path, 'r', encoding='utf-8') as f:
+                # Seek to last processed position
+                f.seek(last_position)
+                
+                for line_num, line in enumerate(f, start=1):
+                    if line.startswith('#fields'):
+                        header_line = line.strip().split('\t')
+                    elif not line.startswith('#'):
+                        new_lines.append(line.strip().split('\t'))
+                
+                # Update position to current file end
+                new_position = f.tell()
+            
+            if not header_line:
+                logger.warning(f"⚠️ Could not find '#fields' header in {log_file_path.name}")
+                return pd.DataFrame()
+            
+            if not new_lines:
+                return pd.DataFrame()
+            
+            # Create DataFrame from new lines only
+            df = pd.DataFrame(new_lines, columns=header_line[1:])
+            
+            # Update tracker with new position
+            self.file_tracker.update_position(file_path_str, new_position)
+            
+            logger.info(f"📖 Read {len(new_lines)} new lines from {log_file_path.name}")
+            return df
+            
+        except Exception as e:
+            logger.error(f"❌ Error reading log file {log_file_path}: {e}")
+            return pd.DataFrame()
+    
+
+    
+    def extract_features_for_detection(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
+        """
+        Extract features for anomaly detection based on specific protocol requirements.
+        """
+        features_df = df.copy()
+        common_features = []
+        
+        # Protocol-specific feature extraction based on your requirements
+        if protocol == 'conn':
+            # CONN.LOG - Key fields for detection
+            numeric_features = ['duration', 'orig_bytes', 'resp_bytes', 'orig_pkts', 'resp_pkts', 
+                              'orig_ip_bytes', 'resp_ip_bytes', 'id.resp_p']
+            categorical_features = ['proto', 'service', 'conn_state']
+            text_features = ['id.orig_h', 'id.resp_h']
+            
+            # Additional derived features for conn
+            if 'duration' in features_df.columns and 'orig_pkts' in features_df.columns:
+                features_df['bytes_per_packet'] = features_df['orig_bytes'] / (features_df['orig_pkts'] + 1)
+                common_features.append('bytes_per_packet')
+            
+            if 'conn_state' in features_df.columns:
+                # Flag suspicious connection states
+                features_df['suspicious_state'] = features_df['conn_state'].isin(['S0', 'REJ', 'RSTO', 'RSTOS0']).astype(int)
+                common_features.append('suspicious_state')
+            
+        elif protocol == 'ntlm':
+            # NTLM.LOG - Authentication anomalies
+            numeric_features = ['id.resp_p']
+            categorical_features = ['success']
+            text_features = ['id.orig_h', 'id.resp_h', 'username', 'hostname', 'domainname', 
+                           'server_nb_computer_name', 'server_dns_computer_name']
+            
+            # Flag suspicious patterns
+            if 'username' in features_df.columns:
+                features_df['service_account'] = features_df['username'].str.contains('svc_|service|admin', case=False).astype(int)
+                common_features.append('service_account')
+            
+            if 'success' in features_df.columns:
+                features_df['auth_failure'] = (features_df['success'] == False).astype(int)
+                common_features.append('auth_failure')
+            
+        elif protocol == 'quic':
+            # QUIC.LOG - Protocol misuse
+            numeric_features = ['id.resp_p']
+            text_features = ['id.orig_h', 'id.resp_h']
+            
+            # Flag non-standard ports
+            if 'id.resp_p' in features_df.columns:
+                features_df['non_standard_port'] = (features_df['id.resp_p'] != 443).astype(int)
+                common_features.append('non_standard_port')
+            
+        elif protocol == 'sip':
+            # SIP.LOG - VoIP anomalies
+            numeric_features = ['id.orig_p', 'id.resp_p', 'response_body_len']
+            categorical_features = ['method']
+            text_features = ['id.orig_h', 'id.resp_h', 'user_agent', 'status_msg']
+            
+            # Flag suspicious SIP methods
+            if 'method' in features_df.columns:
+                features_df['suspicious_method'] = features_df['method'].isin(['OPTIONS', 'INVITE']).astype(int)
+                common_features.append('suspicious_method')
+            
+            if 'id.resp_p' in features_df.columns:
+                features_df['non_standard_sip_port'] = (features_df['id.resp_p'] != 5060).astype(int)
+                common_features.append('non_standard_sip_port')
+            
+        elif protocol == 'smtp':
+            # SMTP.LOG - Email anomalies
+            text_features = ['id.orig_h', 'id.resp_h', 'from', 'to', 'mailfrom', 'rcptto', 'user_agent']
+            
+            # Flag external recipients
+            if 'to' in features_df.columns:
+                features_df['external_recipient'] = features_df['to'].str.contains('@').astype(int)
+                common_features.append('external_recipient')
+            
+        elif protocol == 'software':
+            # SOFTWARE.LOG - New software detection
+            text_features = ['host', 'software_type', 'name', 'version']
+            
+            # Flag new software types
+            if 'software_type' in features_df.columns:
+                features_df['new_software_type'] = 1  # Will be used for frequency analysis
+                common_features.append('new_software_type')
+            
+        elif protocol == 'ssh':
+            # SSH.LOG - Authentication anomalies
+            numeric_features = ['id.resp_p', 'auth_attempts']
+            categorical_features = ['auth_success']
+            text_features = ['id.orig_h', 'id.resp_h']
+            
+            # Flag brute force attempts
+            if 'auth_attempts' in features_df.columns:
+                features_df['high_auth_attempts'] = (features_df['auth_attempts'] > 5).astype(int)
+                common_features.append('high_auth_attempts')
+            
+            if 'auth_success' in features_df.columns:
+                features_df['auth_failure'] = (features_df['auth_success'] == False).astype(int)
+                common_features.append('auth_failure')
+            
+            if 'id.resp_p' in features_df.columns:
+                features_df['non_standard_ssh_port'] = (features_df['id.resp_p'] != 22).astype(int)
+                common_features.append('non_standard_ssh_port')
+            
+        elif protocol == 'tunnel':
+            # TUNNEL.LOG - Tunneling anomalies
+            text_features = ['id.orig_h', 'id.resp_h']
+            categorical_features = ['tunnel_type']
+            
+            # Flag unusual tunnel types
+            if 'tunnel_type' in features_df.columns:
+                features_df['rare_tunnel_type'] = features_df['tunnel_type'].isin(['IPIP', 'VXLAN', 'L2TP']).astype(int)
+                common_features.append('rare_tunnel_type')
+            
+        elif protocol == 'websocket':
+            # WEBSOCKET.LOG - WebSocket anomalies
+            numeric_features = ['id.resp_p']
+            text_features = ['id.orig_h', 'id.resp_h', 'key', 'origin']
+            
+            # Flag suspicious ports
+            if 'id.resp_p' in features_df.columns:
+                features_df['suspicious_ws_port'] = features_df['id.resp_p'].isin([8080, 4444, 9001, 53]).astype(int)
+                common_features.append('suspicious_ws_port')
+            
+        elif protocol == 'x509':
+            # X509.LOG - Certificate anomalies
+            text_features = ['issuer', 'key_length', 'not_valid_after', 'not_valid_before', 'origin']
+            
+            # Flag weak keys
+            if 'key_length' in features_df.columns:
+                features_df['weak_key'] = features_df['key_length'].astype(str).str.isdigit().astype(int) & \
+                                        (pd.to_numeric(features_df['key_length'], errors='coerce') < 2048).astype(int)
+                common_features.append('weak_key')
+            
+        elif protocol == 'dhcp':
+            # DHCP.LOG - Network anomalies
+            text_features = ['client_addr', 'server_addr', 'mac', 'host_name', 'client_fqdn', 'assigned_addr']
+            numeric_features = ['lease_time']
+            
+            # Flag unusual lease times
+            if 'lease_time' in features_df.columns:
+                features_df['unusual_lease'] = (pd.to_numeric(features_df['lease_time'], errors='coerce') > 86400).astype(int)
+                common_features.append('unusual_lease')
+            
+        elif protocol == 'dpd':
+            # DPD.LOG - Protocol detection anomalies
+            numeric_features = ['id.resp_p']
+            categorical_features = ['proto', 'analyzer']
+            text_features = ['id.orig_h', 'id.resp_h']
+            
+            # Flag protocol mismatches
+            if 'analyzer' in features_df.columns:
+                features_df['no_analyzer'] = features_df['analyzer'].isna().astype(int)
+                common_features.append('no_analyzer')
+            
+        elif protocol == 'files':
+            # FILES.LOG - File transfer anomalies
+            numeric_features = ['total_bytes', 'missing_bytes', 'extracted_size', 'overflow_bytes']
+            categorical_features = ['source', 'mime_type']
+            text_features = ['rx_hosts', 'analyzers', 'sha256']
+            
+            # Flag suspicious file types
+            if 'mime_type' in features_df.columns:
+                features_df['suspicious_mime'] = features_df['mime_type'].str.contains('exe|zip|vbs|scr', case=False).astype(int)
+                common_features.append('suspicious_mime')
+            
+            # Flag large files
+            if 'total_bytes' in features_df.columns:
+                features_df['large_file'] = (pd.to_numeric(features_df['total_bytes'], errors='coerce') > 10000000).astype(int)
+                common_features.append('large_file')
+            
+        elif protocol == 'ftp':
+            # FTP.LOG - FTP anomalies
+            numeric_features = ['id.resp_p', 'file_size']
+            categorical_features = ['reply_code']
+            text_features = ['id.orig_h', 'id.resp_h', 'user', 'arg', 'mime_type']
+            
+            # Flag suspicious reply codes
+            if 'reply_code' in features_df.columns:
+                features_df['error_reply'] = features_df['reply_code'].str.startswith('5').astype(int)
+                common_features.append('error_reply')
+            
+        elif protocol == 'http':
+            # HTTP.LOG - Web anomalies
+            numeric_features = ['id.resp_p', 'trans_depth', 'request_body_len', 'status_code']
+            categorical_features = ['method', 'status_code']
+            text_features = ['id.orig_h', 'id.resp_h', 'host', 'user_agent', 'referrer', 'username']
+            
+            # Flag suspicious HTTP methods
+            if 'method' in features_df.columns:
+                features_df['suspicious_method'] = features_df['method'].isin(['PUT', 'DELETE', 'OPTIONS']).astype(int)
+                common_features.append('suspicious_method')
+            
+            # Flag suspicious ports
+            if 'id.resp_p' in features_df.columns:
+                features_df['suspicious_http_port'] = features_df['id.resp_p'].isin([4444, 8080, 53]).astype(int)
+                common_features.append('suspicious_http_port')
+            
+            # Flag large POST requests (potential exfiltration)
+            if 'request_body_len' in features_df.columns:
+                features_df['large_post'] = (pd.to_numeric(features_df['request_body_len'], errors='coerce') > 1000000).astype(int)
+                common_features.append('large_post')
+            
+        elif protocol == 'kerberos':
+            # KERBEROS.LOG - Authentication anomalies
+            categorical_features = ['request_type', 'service', 'success']
+            text_features = ['id.orig_h', 'id.resp_h', 'error_msg', 'username']
+            
+            # Flag authentication failures
+            if 'success' in features_df.columns:
+                features_df['auth_failure'] = (features_df['success'] == False).astype(int)
+                common_features.append('auth_failure')
+            
+        elif protocol == 'syslog':
+            # SYSLOG.LOG - System log anomalies
+            numeric_features = ['id.resp_p']
+            text_features = ['id.orig_h', 'id.resp_h']
+            
+            # Flag non-standard syslog ports
+            if 'id.resp_p' in features_df.columns:
+                features_df['non_standard_syslog_port'] = (features_df['id.resp_p'] != 514).astype(int)
+                common_features.append('non_standard_syslog_port')
+            
+        elif protocol == 'snmp':
+            # SNMP.LOG - Network management anomalies
+            numeric_features = ['id.resp_p', 'get_requests', 'get_bulk_requests', 'get_responses', 'set_requests']
+            categorical_features = ['version', 'community']
+            text_features = ['id.orig_h', 'id.resp_h']
+            
+            # Flag weak community strings
+            if 'community' in features_df.columns:
+                features_df['weak_community'] = features_df['community'].isin(['public', 'private']).astype(int)
+                common_features.append('weak_community')
+            
+            # Flag SET requests (write operations)
+            if 'set_requests' in features_df.columns:
+                features_df['has_set_requests'] = (pd.to_numeric(features_df['set_requests'], errors='coerce') > 0).astype(int)
+                common_features.append('has_set_requests')
+            
+        elif protocol == 'ntp':
+            # NTP.LOG - Time synchronization anomalies
+            numeric_features = ['version', 'mode', 'stratum', 'poll']
+            text_features = ['id.orig_h', 'id.resp_h']
+            
+            # Flag unusual stratum values
+            if 'stratum' in features_df.columns:
+                features_df['unusual_stratum'] = (pd.to_numeric(features_df['stratum'], errors='coerce') > 4).astype(int)
+                common_features.append('unusual_stratum')
+            
+        elif protocol == 'mysql':
+            # MYSQL.LOG - Database anomalies
+            numeric_features = ['id.resp_p', 'rows', 'response_size']
+            categorical_features = ['cmd', 'success']
+            text_features = ['id.orig_h', 'id.resp_h', 'arg']
+            
+            # Flag suspicious commands
+            if 'cmd' in features_df.columns:
+                features_df['suspicious_cmd'] = features_df['cmd'].isin(['drop', 'load', 'outfile']).astype(int)
+                common_features.append('suspicious_cmd')
+            
+            # Flag non-standard MySQL ports
+            if 'id.resp_p' in features_df.columns:
+                features_df['non_standard_mysql_port'] = (features_df['id.resp_p'] != 3306).astype(int)
+                common_features.append('non_standard_mysql_port')
+            
+        elif protocol == 'ldap':
+            # LDAP.LOG - Directory service anomalies
+            numeric_features = ['id.resp_p', 'rows', 'response_size']
+            categorical_features = ['opcode', 'result_code']
+            text_features = ['id.orig_h', 'id.resp_h', 'result_msg']
+            
+            # Flag failed operations
+            if 'result_code' in features_df.columns:
+                features_df['failed_operation'] = (pd.to_numeric(features_df['result_code'], errors='coerce') != 0).astype(int)
+                common_features.append('failed_operation')
+            
+            # Flag non-standard LDAP ports
+            if 'id.resp_p' in features_df.columns:
+                features_df['non_standard_ldap_port'] = ~features_df['id.resp_p'].isin([389, 636]).astype(int)
+                common_features.append('non_standard_ldap_port')
+            
+        elif protocol == 'ldap_search':
+            # LDAP_SEARCH.LOG - Search anomalies
+            numeric_features = ['id.resp_p']
+            categorical_features = ['scope', 'deref']
+            text_features = ['id.orig_h', 'id.resp_h', 'attributes', 'base_object', 'filter', 'extensions']
+            
+            # Flag broad searches
+            if 'scope' in features_df.columns:
+                features_df['broad_scope'] = (features_df['scope'] == 'subtree').astype(int)
+                common_features.append('broad_scope')
+            
+        elif protocol == 'known_services':
+            # KNOWN_SERVICES.LOG - Service discovery anomalies
+            text_features = ['host', 'port_proto', 'service']
+            
+            # Flag new services
+            features_df['new_service'] = 1  # Will be used for frequency analysis
+            common_features.append('new_service')
+            
+        # Default feature extraction for remaining protocols
+        else:
+            # Generic feature extraction for unknown protocols
+            logger.info(f"🔧 Using default feature extraction for {protocol}")
+            
+            # Default numeric features
+            numeric_features = []
+            categorical_features = []
+            text_features = []
+            
+            # Try to identify common fields
+            if 'duration' in features_df.columns:
+                numeric_features.append('duration')
+            if 'orig_bytes' in features_df.columns:
+                numeric_features.append('orig_bytes')
+            if 'resp_bytes' in features_df.columns:
+                numeric_features.append('resp_bytes')
+            if 'id.resp_p' in features_df.columns:
+                numeric_features.append('id.resp_p')
+            if 'id.orig_p' in features_df.columns:
+                numeric_features.append('id.orig_p')
+            
+            # Common categorical fields
+            if 'proto' in features_df.columns:
+                categorical_features.append('proto')
+            if 'service' in features_df.columns:
+                categorical_features.append('service')
+            if 'success' in features_df.columns:
+                categorical_features.append('success')
+            
+            # Common text fields
+            if 'id.orig_h' in features_df.columns:
+                text_features.append('id.orig_h')
+            if 'id.resp_h' in features_df.columns:
+                text_features.append('id.resp_h')
+            if 'host' in features_df.columns:
+                text_features.append('host')
+            if 'user_agent' in features_df.columns:
+                text_features.append('user_agent')
+        
+        # Convert numeric features
+        for col in numeric_features:
+            if col in features_df.columns:
+                features_df[col] = pd.to_numeric(features_df[col], errors='coerce').fillna(0)
+                common_features.append(col)
+        
+        # Categorical features (one-hot encoding)
+        for col in categorical_features:
+            if col in features_df.columns:
+                dummies = pd.get_dummies(features_df[col], prefix=col)
+                features_df = pd.concat([features_df, dummies], axis=1)
+                common_features.extend(dummies.columns.tolist())
+        
+        # Text features (length extraction)
+        for col in text_features:
+            if col in features_df.columns:
+                features_df[f'{col}_length'] = features_df[col].astype(str).str.len().fillna(0)
+                common_features.append(f'{col}_length')
+        
+        # Fallback: use all numeric columns if no features extracted
+        if not common_features:
+            numeric_cols = features_df.select_dtypes(include=[np.number]).columns.tolist()
+            if numeric_cols:
+                common_features = numeric_cols
+            else:
+                # Extract length features from all text columns
+                text_cols = features_df.select_dtypes(include=['object']).columns.tolist()
+                for col in text_cols:
+                    if col not in common_features:
+                        features_df[f'{col}_length'] = features_df[col].astype(str).str.len().fillna(0)
+                        common_features.append(f'{col}_length')
+        
+        if common_features:
+            return features_df[common_features]
+        else:
+            return pd.DataFrame()
+    
+    
+    
+    def detect_anomalies(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
+        """
+        Detect anomalies in the data using trained models.
+        """
+        if protocol not in self.models:
+            logger.warning(f"⚠️ No model available for {protocol}")
+            return pd.DataFrame()
+        
+        try:
+            # Extract features
+            features_df = self.extract_features_for_detection(df, protocol)
+            
+            if features_df.empty:
+                logger.warning(f"⚠️ No features extracted for {protocol}")
+                return pd.DataFrame()
+            
+            rule_hits = self.rules_engine.process(protocol, df, source="live")
+            if rule_hits is not None and not rule_hits.empty:
+                ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+                out_path = Path(self.out_dir or ".") / f"rules_{protocol}_{ts}.csv"
+                rule_hits.to_csv(out_path, index=False)
+                logger.warning(f"🚨 Rules fired for {protocol}: {len(rule_hits)} rows (post-whitelist) -> {out_path}")
+
+            # Get model data
+            model_data = self.models[protocol]
+            scaler = model_data['scaler']
+            iso_forest = model_data['isolation_forest']
+            oc_svm = model_data['one_class_svm']
+            expected_features = model_data['feature_columns']
+            
+            # Ensure we have the expected features
+            missing_features = set(expected_features) - set(features_df.columns)
+            if missing_features:
+                logger.warning(f"⚠️ Missing features for {protocol}: {missing_features}")
+                # Add missing features with zeros
+                for feature in missing_features:
+                    features_df[feature] = 0
+            
+            # Select only expected features
+            features_df = features_df[expected_features]
+            
+            # Remove NaN values
+            features_df = features_df.dropna()
+            
+            if features_df.empty:
+                logger.warning(f"⚠️ No valid data after feature extraction for {protocol}")
+                return pd.DataFrame()
+            
+            # Scale features
+            X_scaled = scaler.transform(features_df)
+            
+            # Run anomaly detection
+            iso_predictions = iso_forest.predict(X_scaled)
+            svm_predictions = oc_svm.predict(X_scaled)
+            
+            # Combine predictions (1 = normal, -1 = anomaly)
+            combined_predictions = (iso_predictions + svm_predictions) / 2
+            
+            # Create results DataFrame
+            results_df = df.copy()
+            results_df['anomaly_score'] = combined_predictions
+            results_df['is_anomaly'] = combined_predictions < 0
+            results_df['protocol'] = protocol
+            results_df['detection_time'] = datetime.now().isoformat()
+            
+            # Filter anomalies
+            anomalies_df = results_df[results_df['is_anomaly'] == True]
+            
+            if not anomalies_df.empty:
+                logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol}")
+                return anomalies_df
+            else:
+                logger.info(f"✅ No anomalies detected in {protocol}")
+                return pd.DataFrame()
+                
+        except Exception as e:
+            logger.error(f"❌ Error detecting anomalies for {protocol}: {e}")
+            return pd.DataFrame()
+    
+    def process_log_file(self, log_file_path: Path):
+        """
+        Process a single log file for anomaly detection.
+        Uses incremental reading to only process new lines.
+        """
+        # Extract protocol from filename
+        protocol = log_file_path.name.split('.')[0]
+        
+        logger.info(f"🔍 Processing {protocol} log: {log_file_path.name}")
+        
+        # Read only new lines from log file
+        df = self.read_zeek_log_incremental(log_file_path)
+        
+        if df.empty:
+            logger.debug(f"⏭️ No new content in {log_file_path.name}")
+            return
+        
+        # Detect anomalies
+        anomalies_df = self.detect_anomalies(df, protocol)
+        
+        # Save anomalies if found
+        if not anomalies_df.empty:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            output_file = f"anomalies_{protocol}_{timestamp}.csv"
+            anomalies_df.to_csv(output_file, index=False)
+            logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol}, saved to: {output_file}")
+        else:
+            logger.info(f"✅ No anomalies detected in {protocol} ({len(df)} new lines)")
+    
+    def scan_current_directory(self):
+        """
+        Scan the current directory for new log files.
+        """
+        logger.info("🔍 Scanning current directory for new log files...")
+        
+        # Find all .log files in current directory
+        log_files = list(self.current_dir.glob('*.log'))
+        
+        if not log_files:
+            logger.info("📁 No .log files found in current directory")
+            return
+        
+        logger.info(f"📁 Found {len(log_files)} log files")
+        
+        for log_file in log_files:
+            self.process_log_file(log_file)
+    
+    def run_continuous_monitoring(self, scan_interval: int = 30):
+        """
+        Run continuous monitoring of the current directory.
+        """
+        logger.info(f"🚀 Starting continuous monitoring of {self.current_dir}")
+        logger.info(f"⏰ Scan interval: {scan_interval} seconds")
+        
+        try:
+            while True:
+                self.scan_current_directory()
+                time.sleep(scan_interval)
+                
+        except KeyboardInterrupt:
+            logger.info("⏹️ Monitoring stopped by user")
+        except Exception as e:
+            logger.error(f"❌ Error in monitoring: {e}")
+
+def main():
+    parser = argparse.ArgumentParser(description="Live Anomaly Detection System")
+    parser.add_argument("--current-dir", default="/home/ubuntu/NSA/current", 
+                       help="Directory to monitor for new log files")
+    parser.add_argument("--models-dir", default="trained_models", 
+                       help="Directory containing trained models")
+    parser.add_argument("--scan-interval", type=int, default=30, 
+                       help="Scan interval in seconds (default: 30)")
+    parser.add_argument("--single-scan", action="store_true", 
+                       help="Run single scan instead of continuous monitoring")
+    
+    args = parser.parse_args()
+    
+    # Validate inputs
+    if not os.path.exists(args.current_dir):
+        logger.error(f"❌ Current directory does not exist: {args.current_dir}")
+        sys.exit(1)
+    
+    if not os.path.exists(args.models_dir):
+        logger.error(f"❌ Models directory does not exist: {args.models_dir}")
+        sys.exit(1)
+    
+    # Initialize detector
+    detector = LiveAnomalyDetector(args.current_dir, args.models_dir)
+    
+    if args.single_scan:
+        # Run single scan
+        detector.scan_current_directory()
+    else:
+        # Run continuous monitoring
+        detector.run_continuous_monitoring(args.scan_interval)
+
+if __name__ == '__main__':
+    main() 

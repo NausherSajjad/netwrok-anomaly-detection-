@@ -1,0 +1,23 @@
+{
+  "file_positions": {
+    "/usr/local/zeek/logs/current/quic.log": 1657,
+    "/usr/local/zeek/logs/current/sip.log": 489770,
+    "/usr/local/zeek/logs/current/ntp.log": 1571157,
+    "/usr/local/zeek/logs/current/conn.log": 182311828,
+    "/usr/local/zeek/logs/current/ssh.log": 216544,
+    "/usr/local/zeek/logs/current/ldap.log": 108504,
+    "/usr/local/zeek/logs/current/ftp.log": 622672,
+    "/usr/local/zeek/logs/current/http.log": 43984647,
+    "/usr/local/zeek/logs/current/dns.log": 157285923,
+    "/usr/local/zeek/logs/current/dpd.log": 177243,
+    "/usr/local/zeek/logs/current/files.log": 30682424,
+    "/usr/local/zeek/logs/current/snmp.log": 1147859,
+    "/usr/local/zeek/logs/current/syslog.log": 174098357,
+    "/usr/local/zeek/logs/current/dhcp.log": 74416,
+    "/usr/local/zeek/logs/current/smtp.log": 185913,
+    "/usr/local/zeek/logs/current/ldap_search.log": 30368,
+    "/usr/local/zeek/logs/current/kerberos.log": 8871,
+    "/usr/local/zeek/logs/current/mysql.log": 21757
+  },
+  "last_check": null
+}

@@ -1,0 +1,287 @@
+{
+  "detection_thresholds": {
+    "conn": {
+      "long_connection_seconds": 3600,
+      "high_data_transfer_bytes": 10000000,
+      "port_scan_threshold": 20,
+      "connection_frequency_threshold": 100,
+      "data_exfiltration_ratio": 10.0,
+      "suspicious_ports": [22, 23, 3389, 5900, 1433, 3306, 5432],
+      "high_entropy_threshold": 7.0
+    },
+    "dns": {
+      "high_traffic_queries": 1000,
+      "dga_entropy_threshold": 3.5,
+      "dns_tunneling_threshold": 100,
+      "suspicious_domains": ["malware.com", "phishing.net", "botnet.org"],
+      "long_query_threshold": 50
+    },
+    "http": {
+      "suspicious_user_agents": ["bot", "crawler", "scanner"],
+      "high_request_frequency": 100,
+      "suspicious_methods": ["PUT", "DELETE", "TRACE"],
+      "large_payload_threshold": 1000000
+    },
+    "ssl": {
+      "weak_ciphers": ["RC4", "DES", "3DES"],
+      "suspicious_certificates": ["self-signed", "expired"],
+      "high_ssl_errors": 50
+    },
+    "ssh": {
+      "failed_auth_attempts": 5,
+      "suspicious_versions": ["SSH-1.0"],
+      "high_connection_frequency": 50
+    }
+  },
+  "ml_thresholds": {
+    "isolation_forest": {
+      "anomaly_score_threshold": -0.1,
+      "high_severity_threshold": -0.3,
+      "contamination": 0.1
+    },
+    "slips_ocsvm": {
+      "anomaly_score_threshold": -0.1,
+      "high_severity_threshold": -0.3,
+      "nu": 0.1
+    }
+  },
+  "large_value_handling": {
+    "large_value_threshold": 1000000000,
+    "extreme_value_threshold": 10000000000,
+    "max_string_length": 10000,
+    "chunk_size": 50000,
+    "enable_log_scaling": true,
+    "enable_large_transfer_flags": true
+  },
+  "memory_safety": {
+    "max_chunks_per_file": 999999999,
+    "max_lines_per_chunk": 20000,
+    "max_chunk_size_mb": 500,
+    "max_features_in_memory": 200,
+    "max_total_samples": 999999999,
+    "max_feature_matrix_mb": 5000,
+    "max_samples_after_truncate": 100000
+  },
+  "false_positive_reduction": {
+    "whitelists": {
+      "trusted_ips": [
+        "127.0.0.1",
+        "::1",
+        "192.168.1.1",
+        "192.168.0.1",
+        "10.0.0.1",
+        "172.16.0.1"
+      ],
+      "trusted_domains": [
+        "google.com",
+        "microsoft.com",
+        "apple.com",
+        "amazon.com",
+        "cloudflare.com",
+        "akamai.com",
+        "fastly.com",
+        "*.googleapis.com",
+        "*.microsoft.com",
+        "*.apple.com",
+        "*.amazonaws.com",
+        "*.cloudflare.com",
+		 "*.TANKRED.CH",
+        "*.DMZTALUS.LOCAL",
+        "*.talus.ch"
+
+      ],
+      "trusted_services": [
+       
+      ],
+      "trusted_user_agents": [
+        "Mozilla/5.0",
+        "Chrome/",
+        "Firefox/",
+        "Safari/",
+        "Edge/",
+        "curl/",
+        "wget/"
+      ]
+    },
+    "query_filters": {
+      "dns_benign_patterns": [
+        "dmarc.",
+        "spf.",
+        "dkim.",
+        "test.local",
+        "localhost",
+        "localdomain",
+        "*.local",
+        "*.test",
+        "*.dev",
+        "*.staging",
+        "*.internal",
+        "*.corp",
+        "*.company",
+        "*.office",
+        "*.home",
+        "*.lan",
+        "*.workgroup",
+		"*.TANKRED.CH",
+        "*.DMZTALUS.LOCAL",
+        "*.talus.ch"
+
+      ],
+      "http_benign_patterns": [
+        "/favicon.ico",
+        "/robots.txt",
+        "/health",
+        "/status",
+        "/ping",
+        "/metrics",
+        "/api/health",
+        "/api/status",
+        "/api/v1/health",
+        "/api/v1/status"
+      ],
+      "ssl_benign_patterns": [
+        "*.google.com",
+        "*.microsoft.com",
+        "*.apple.com",
+        "*.amazon.com",
+        "*.cloudflare.com",
+		 "*.TANKRED.CH",
+        "*.DMZTALUS.LOCAL",
+        "*.talus.ch"
+
+      ]
+    },
+    "protocol_specific_thresholds": {
+      "conn": {
+        "long_connection_seconds": 7200,
+        "high_data_transfer_bytes": 50000000,
+        "port_scan_threshold": 50,
+        "connection_frequency_threshold": 200
+      },
+      "dns": {
+        "high_traffic_queries": 2000,
+        "dga_entropy_threshold": 4.0,
+        "dns_tunneling_threshold": 150,
+        "long_query_threshold": 80
+      },
+      "http": {
+        "high_request_frequency": 200,
+        "large_payload_threshold": 5000000
+      },
+      "ssl": {
+        "high_ssl_errors": 100
+      },
+      "ssh": {
+        "failed_auth_attempts": 10,
+        "high_connection_frequency": 100
+      }
+    },
+    "auto_exclusion": {
+      "enabled": true,
+      "exclude_private_ips": false,
+      "exclude_localhost": true,
+      "exclude_common_ports": [],
+      "exclude_known_services": false,
+      "exclude_whitelisted_patterns": false
+    },
+    "severity_adjustment": {
+      "reduce_severity_for_whitelisted": true,
+      "reduce_severity_for_private_ips": true,
+      "reduce_severity_for_common_patterns": true,
+      "severity_reduction_factor": 0.5
+    }
+  },
+  "interpretation_guidelines": {
+    "conn": {
+      "long_connection": "Connection duration exceeds normal threshold. Normal: < 1 hour, Current: {duration}s",
+      "high_data_transfer": "Data transfer exceeds normal threshold. Normal: < 10MB, Current: {bytes} bytes",
+      "port_scan": "Multiple connections to different ports from same source. Ports: {ports}",
+      "data_exfiltration": "Unusual data transfer ratio (outbound >> inbound). Ratio: {ratio}:1"
+    },
+    "dns": {
+      "high_entropy": "DNS query has high entropy (potential DGA). Entropy: {entropy} (Normal: < 3.5)",
+      "dns_tunneling": "Long DNS query (potential tunneling). Length: {length} (Normal: < 100)",
+      "suspicious_domain": "Query to known suspicious domain: {domain}"
+    },
+    "http": {
+      "suspicious_ua": "Suspicious user agent detected: {user_agent}",
+      "high_frequency": "High HTTP request frequency: {count} requests",
+      "large_payload": "Large HTTP payload detected: {size} bytes"
+    },
+    "ssl": {
+      "weak_cipher": "Weak SSL cipher detected: {cipher}",
+      "cert_issue": "SSL certificate issue: {issue}",
+      "ssl_errors": "High number of SSL errors: {count}"
+    },
+    "ssh": {
+      "auth_failures": "Multiple SSH authentication failures: {count}",
+      "suspicious_version": "Suspicious SSH version: {version}",
+      "high_frequency": "High SSH connection frequency: {count}"
+    }
+  },
+  "log_rotation": {
+    "max_size_mb": 100,
+    "max_files": 5
+  },
+  "monitoring": {
+    "check_interval_seconds": 30,
+    "file_position_save_interval": 300,
+    "detailed_reports_enabled": true,
+    "live_log_enabled": true
+  },
+  "feature_extraction": {
+    "numeric_columns": ["duration", "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts", "id.resp_p", "id.orig_p"],
+    "ip_columns": ["id.orig_h", "id.resp_h"],
+    "string_columns": ["query", "host", "uri", "user_agent", "server_name"],
+    "categorical_columns": ["proto", "service", "conn_state", "method", "status_code", "id.resp_p", "id.orig_p"]
+  },
+  "protocol_feature_fields": {
+    "conn": ["id.orig_h", "id.resp_h", "id.resp_p", "proto", "service", "duration", "orig_bytes", "resp_bytes", "conn_state", "orig_pkts", "resp_pkts"],
+	"dns": ["id.orig_h", "id.resp_h", "id.resp_p", "proto", "rejected", "qtype", "qtype_name"],
+    "ntlm": ["id.resp_p", "id.orig_h", "id.resp_h", "username", "hostname", "domainname", "server_nb_computer_name", "server_dns_computer_name", "server_tree_name", "success"],
+    "quic": ["id.orig_h", "id.resp_h", "id.resp_p"],
+    "sip": ["id.orig_h",  "id.resp_h", "id.resp_p", "method", "user_agent", "status_msg"],
+    "smtp": ["id.orig_h", "id.resp_h", "id.resp_p", "from", "to", "mailfrom", "rcptto", "user_agent"],
+    "software": ["host", "software_type", "name", "version"],
+    "ssh": ["id.orig_h", "id.resp_h", "id.resp_p", "auth_success", "auth_attempts"],
+    "tunnel": ["id.orig_h", "id.resp_h", "tunnel_type"],
+    "websocket": ["id.orig_h", "id.resp_h", "id.resp_p", "key", "origin"],
+    "x509": ["issuer", "key_length", "not_valid_after", "not_valid_before", "origin"],
+    "dhcp": ["client_addr", "server_addr", "mac", "host_name", "client_fqdn", "assigned_addr", "lease_time", "msg_types"],
+    "dpd": ["id.resp_p", "proto", "analyzer", "id.orig_h", "id.resp_h"],
+    "files": ["rx_hosts", "source", "analyzers", "mime_type", "total_bytes", "missing_bytes", "extracted_size", "overflow_bytes", "timedout"],
+    "ftp": ["id.orig_h", "id.resp_h", "id.resp_p", "user", "arg", "mime_type", "file_size", "reply_code", "data_channel_passive", "data_channel_orig_h", "data_channel_resp_h"],
+    "http": ["id.orig_h", "id.resp_h", "id.resp_p", "method", "host", "user_agent", "status_code", "referrer", "username"],
+    "kerberos": ["id.orig_h", "id.resp_h", "request_type", "service", "success", "error_msg", "forwardable", "renewable", "till", "referrer", "username"],
+    "syslog": ["id.orig_h", "id.resp_h", "id.resp_p"],
+    "snmp": ["id.orig_h", "id.resp_h", "id.resp_p", "version", "community", "get_requests", "get_bulk_requests", "get_responses", "set_requests"],
+    "ntp": ["id.orig_h", "id.resp_h", "version", "mode", "stratum", "poll", "root_delay", "root_dispersion"],
+    "mysql": ["id.orig_h", "id.resp_h", "id.resp_p", "success", "response_size"],
+    "ldap": ["id.orig_h", "id.resp_h", "id.resp_p", "opcode", "result_code", "result_msg", "response_size"],
+    "ldapsearch": ["id.orig_h", "id.resp_h", "id.resp_p", "scope", "deref", "attributes", "base_object", "filter", "extensions"],
+    "known_service": ["host", "port_proto", "service"]
+  },
+  "alerting": {
+    "email_enabled": false,
+    "webhook_enabled": false,
+    "webhook_url": "",
+    "email_recipients": [],
+    "alert_severity_levels": ["low", "medium", "high", "critical"]
+  },
+  "high_entropy_fields": {
+    "dns": ["query"],
+    "http": ["uri", "host", "user_agent", "cookie"],
+    "ssl": ["server_name", "subject", "issuer"],
+    "tunnel": ["client", "server"],
+    "ftp": ["user", "password", "filename"]
+  },
+  "shap_lime_auto_whitelist": {
+    "conn": [
+      {"feature": "id.orig_h", "value": "192.168.10.28"},
+      {"feature": "service", "value": "-"}
+    ],
+    "ntp": [
+      {"feature": "id.resp_h", "value": "10.0.0.1"}
+    ]
+  }
+} 

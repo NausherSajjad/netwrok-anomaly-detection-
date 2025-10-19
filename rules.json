@@ -1,0 +1,1079 @@
+{
+  "rule_based_detections": {
+    "conn.LOG": [
+      {
+        "name": "Short-Lived High-Volume Connections (Scanning)",
+        "description": "Detects short connections with few packets and failed connection states, indicative of scanning.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "duration", "operator": "<=", "value": 1.0, "unit": "seconds"},
+          {"field": "orig_pkts", "operator": "<=", "value": 3},
+          {"field": "resp_pkts", "operator": "<=", "value": 3},
+          {"field": "conn_state", "operator": "in", "value": ["S0", "REJ", "RSTO", "RSTR", "SH"]},
+          {"field": "history", "operator": "contains", "value": "s", "description": "S - SYN received from responder"},
+          {"field": "history", "operator": "contains", "value": "r", "description": "R - Responder sent RST"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Fan-out Behavior (Many External Connections)",
+        "description": "Detects internal hosts connecting to many different external IPs in a short time window.",
+        "severity": "high",
+        "conditions": [
+          {
+            "field": "local_orig",
+            "operator": "==",
+            "value": "T"
+          },
+          {
+            "field": "local_resp",
+            "operator": "==",
+            "value": "F"
+          },
+          {
+            "aggregate": {
+              "over_period": "60s",
+              "group_by": "id.orig_h",
+              "count_unique": "id.resp_h",
+              "operator": ">=",
+              "value": 20,
+              "description": "20+ unique external IPs contacted in 60s"
+            }
+          }
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Exfiltration via Large Payloads (DNS/HTTP)",
+        "description": "Detects large byte counts from internal to external destinations over protocols like DNS or HTTP, indicating potential data exfiltration.",
+        "severity": "high",
+        "conditions": [
+          {"field": "local_orig", "operator": "==", "value": "T", "description": "Originator is internal"},
+          {"field": "local_resp", "operator": "==", "value": "F", "description": "Responder is external"},
+          {"field": "service", "operator": "in", "value": ["dns", "http"]},
+          {"field": "resp_bytes", "operator": ">=", "value": 10000, "unit": "bytes", "description": "Large response size"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Unexpected Protocol Usage (Known Bad Combinations)",
+        "description": "Detects traffic using unexpected services on suspicious ports (e.g., QUIC on port 53, SSH on port 80).",
+        "severity": "high",
+        "conditions": [
+          {"or": [
+            {"and": [
+              {"field": "proto", "operator": "==", "value": "udp"},
+              {"field": "id.resp_p", "operator": "==", "value": 53},
+              {"field": "service", "operator": "==", "value": "quic"}
+            ]},
+            {"and": [
+              {"field": "proto", "operator": "==", "value": "tcp"},
+              {"field": "id.resp_p", "operator": "==", "value": 80},
+              {"field": "service", "operator": "==", "value": "ssh"}
+            ]},
+            {"and": [
+              {"field": "proto", "operator": "==", "value": "tcp"},
+              {"field": "id.resp_p", "operator": "==", "value": 443},
+              {"field": "service", "operator": "==", "value": "ftp"}
+            ]}
+          ]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Abnormal TCP State Patterns (Many Malformed Flags)",
+        "description": "Detects connections with malformed flag sequences, indicating suspicious activity. (Note: 'malformed flag sequences' is high-level; specific 'history' values are examples)",
+        "severity": "high",
+        "conditions": [
+          {"field": "history", "operator": "contains_any", "value": ["C", "F", "G", "H", "K", "L", "Q", "T", "U", "V", "W", "X", "Y", "Z"], "description": "Suspicious history flags, e.g., FIN, RST, No SYN, Bad checksum"}
+        ],
+        "action": "alert"
+      }
+    ],
+    "NTLM.LOG": [
+      {
+        "name": "Brute Force or Credential Stuffing (Failed Logins)",
+        "description": "Detects multiple failed logins from one host using different usernames.",
+        "severity": "high",
+        "conditions": [
+          {"field": "success", "operator": "==", "value": false},
+          {"aggregate": {
+            "over_period": "60s",
+            "group_by": "id.orig_h",
+            "count_unique": "username",
+            "operator": ">=", "value": 5, "description": "5+ unique usernames from same host in 60s"
+          }}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Unusual Ports for NTLM Traffic",
+        "description": "Identifies NTLM traffic on unexpected ports (default NTLM often on SMB ports 445/139).",
+        "severity": "medium",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [139, 445]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "QUIC.LOG": [
+      {
+        "name": "QUIC on Non-Standard Ports",
+        "description": "Detects QUIC protocol usage over unusual ports (other than 443/UDP).",
+        "severity": "medium",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [443]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "DNS.LOG": [
+      {
+        "name": "Suspiciously Long DNS Queries (Potential Tunneling)",
+        "description": "Detects DNS queries with excessively long query names, indicative of tunneling behavior.",
+        "severity": "high",
+        "conditions": [
+          {
+            "field": "query",
+            "operator": "length>=",
+            "value": 100,
+            "description": "Query name is 100 characters or longer"
+          },
+          {
+            "field": "qtype_name",
+            "operator": "in",
+            "value": ["TXT", "NULL", "A"],
+            "description": "Unusual types often used in tunneling"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "SIP.LOG": [
+      {
+        "name": "SIP Scanning or Probing (OPTIONS/INVITE)",
+        "description": "Detects repeated OPTIONS or INVITE requests from unknown sources or random ports, indicative of scanning.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "method", "operator": "in", "value": ["OPTIONS", "INVITE"]},
+          {"aggregate": {
+            "over_period": "60s",
+            "group_by": "id.orig_h",
+            "count": "*",
+            "operator": ">=", "value": 10, "description": "10+ OPTIONS/INVITE requests from same host in 60s"
+          }}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "SIP on Non-Standard Ports",
+        "description": "Identifies SIP traffic on ports other than 5060 (UDP/TCP).",
+        "severity": "low",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [5060]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Payload Anomalies (Unexpected Response Sizes)",
+        "description": "Detects unexpected response sizes (very small or very large) for a given method. (Thresholds are examples, tune for your environment)",
+        "severity": "medium",
+        "conditions": [
+          {"or": [
+            {"field": "response_body_len", "operator": ">=", "value": 10240, "description": "Very large response body (10KB+)"},
+            {"and": [
+              {"field": "response_body_len", "operator": "<=", "value": 10, "description": "Very small response body (10 bytes or less)"},
+              {"field": "method", "operator": "not in", "value": ["REGISTER", "OPTIONS"], "description": "Excluding methods typically with small responses"}
+            ]}
+          ]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "SMTP.LOG": [
+      {
+        "name": "SMTP Beaconing or Exfiltration (Internal to Rare External)",
+        "description": "Detects internal hosts sending mail to rare or external servers (requires external server blacklist/whitelist).",
+        "severity": "high",
+        "conditions": [
+          {"field": "local_orig", "operator": "==", "value": "T"},
+          {"field": "local_resp", "operator": "==", "value": "F"},
+          {"field": "id.resp_h", "operator": "not in", "value": ["your_approved_external_mail_server1.com", "your_approved_external_mail_server2.com"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Unauthorized Mail Servers",
+        "description": "Identifies clients sending mail to unapproved SMTP servers.",
+        "severity": "high",
+        "conditions": [
+          {"field": "local_orig", "operator": "==", "value": "T"},
+          {"field": "id.resp_h", "operator": "not in", "value": ["your_internal_mail_server.com", "your_approved_external_mail_server1.com"]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "Software.LOG": [],
+    "SSH.LOG": [
+      {
+        "name": "Brute Force or Password Guessing Attempts",
+        "description": "Detects IPs with high numbers of authentication attempts, especially if all fail.",
+        "severity": "high",
+        "conditions": [
+          {"field": "auth_success", "operator": "==", "value": false},
+          {"aggregate": {
+            "over_period": "300s",
+            "group_by": "id.orig_h",
+            "count": "*",
+            "operator": ">=", "value": 10, "description": "10+ failed auth attempts from same host in 5 minutes"
+          }}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "SSH on Non-Standard Ports",
+        "description": "Identifies SSH servers running on ports other than 22.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [22]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Login Success After Many Failures",
+        "description": "Detects successful logins after a high number of preceding failed attempts from the same source.",
+        "severity": "high",
+        "conditions": [
+          {"field": "auth_success", "operator": "==", "value": true},
+          {"contextual_aggregate": {
+            "previous_events": "10",
+            "time_window": "300s",
+            "group_by": "id.orig_h",
+            "count_condition": {"field": "auth_success", "operator": "==", "value": false},
+            "operator": ">=", "value": 5, "description": "5+ failed attempts before a successful one from same host"
+          }}
+        ],
+        "action": "alert"
+      }
+    ],
+    "Tunnel.LOG": [
+      {
+        "name": "Rare Tunnel Type Detected",
+        "description": "Detects unusual encapsulation methods (e.g., IPIP, VXLAN, L2TP) suddenly appearing.",
+        "severity": "high",
+        "conditions": [
+          {"field": "tunnel_type", "operator": "in", "value": ["IPIP", "VXLAN", "L2TP", "GRE", "SSTP", "PPTP", "SoftEther", "OpenVPN"]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "WebSocket.LOG": [
+      {
+        "name": "WebSocket on Non-Standard Ports",
+        "description": "Detects WebSockets on ports like 8080, 4444, 9001, or 53.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "in", "value": [8080, 4444, 9001, 53]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Unusual Origin Path",
+        "description": "Identifies rare or malformed origin strings like /admin/console or /C2/exfil.",
+        "severity": "high",
+        "conditions": [
+          {"field": "origin", "operator": "contains_any", "value": ["/admin/console", "/C2/", "/exfil", "/cmd.exe", "msfadmin", "jndi", "ldap://", "ncacn_np", "/.git/config"]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "x509.LOG": [
+      {
+        "name": "Self-Signed or Malicious CA",
+        "description": "Detects certificates issued by untrusted, unknown, or self-signed Certificate Authorities (CAs). Requires a whitelist of trusted issuers.",
+        "severity": "high",
+        "conditions": [
+          {"field": "issuer", "operator": "not in", "value": ["/C=US/O=Let's Encrypt/CN=R3", "/C=US/O=DigiCert Inc/OU=www.digicert.com/CN=DigiCert Global Root G2", "your_internal_CA_name"]},
+          {"field": "subject", "operator": "==", "field": "issuer", "description": "Self-signed certificate where subject equals issuer"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Certificate Expired or Not Yet Valid",
+        "description": "Identifies certificates that are expired, backdated, or not yet valid.",
+        "severity": "high",
+        "conditions": [
+          {"field": "not_valid_after", "operator": "<", "value": "CURRENT_TIMESTAMP"},
+          {"field": "not_valid_before", "operator": ">", "value": "CURRENT_TIMESTAMP"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Weak or Unusual Key Parameters",
+        "description": "Detects the use of weak keys (e.g., 512, 1024), old signature algorithms (e.g., md5WithRSAEncryption).",
+        "severity": "high",
+        "conditions": [
+          {"or": [
+            {"field": "key_length", "operator": "<=", "value": 1024},
+            {"field": "sig_alg", "operator": "==", "value": "md5WithRSAEncryption"}
+          ]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "DHCP.LOG": [
+      {
+        "name": "Client Gets IP Outside Expected Subnet",
+        "description": "Identifies clients receiving IP addresses outside their expected subnet (requires defining valid subnets).",
+        "severity": "high",
+        "conditions": [
+          {"field": "assigned_addr", "operator": "not in_subnet", "value": ["192.168.1.0/24", "10.0.0.0/8"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Unusual Lease Duration",
+        "description": "Identifies abnormally long lease times (e.g., infinite leases).",
+        "severity": "medium",
+        "conditions": [
+          {"field": "lease_time", "operator": "==", "value": 0, "description": "Infinite lease (often represented as 0)"},
+          {"field": "lease_time", "operator": ">=", "value": 864000, "description": "Very long lease (e.g., 10 days or more in seconds)"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Invalid or Unusual DHCP Message Sequences (DECLINE)",
+        "description": "Identifies non-standard DHCP message sequences (e.g., repeated DECLINE).",
+        "severity": "medium",
+        "conditions": [
+          {"field": "msg_types", "operator": "contains", "value": "DECLINE"},
+          {"aggregate": {
+            "over_period": "60s",
+            "group_by": "client_addr",
+            "count_condition": {"field": "msg_types", "operator": "contains", "value": "DECLINE"},
+            "operator": ">=", "value": 3, "description": "3+ DECLINE messages from same client in 60s"
+          }}
+        ],
+        "action": "alert"
+      }
+    ],
+    "dpd.LOG": [
+      {
+        "name": "Protocol Mismatch (Application vs. Port)",
+        "description": "Detects when the identified application-layer protocol (analyzer) does not match the expected port.",
+        "severity": "high",
+        "conditions": [
+          {"or": [
+            {"and": [
+              {"field": "analyzer", "operator": "==", "value": "http"},
+              {"field": "id.resp_p", "operator": "not in", "value": [80, 8080]}
+            ]},
+            {"and": [
+              {"field": "analyzer", "operator": "==", "value": "ssl"},
+              {"field": "id.resp_p", "operator": "not in", "value": [443, 8443]}
+            ]},
+            {"and": [
+              {"field": "analyzer", "operator": "==", "value": "ssh"},
+              {"field": "id.resp_p", "operator": "not in", "value": [22]}
+            ]},
+            {"and": [
+              {"field": "analyzer", "operator": "==", "value": "dns"},
+              {"field": "id.resp_p", "operator": "not in", "value": [53]}
+            ]}
+          ]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Unknown or Undetected Protocol Traffic",
+        "description": "Flags connections where Zeek fails to detect any application-layer protocol (analyzer is empty or missing), especially on non-standard ports.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "analyzer", "operator": "is_empty"},
+          {"field": "id.resp_p", "operator": "not in", "value": [80, 443, 22, 53, 21, 23, 25, 110, 143, 3389, 5900, 445, 139]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "ssl.LOG": [
+      {
+        "name": "SSL/TLS Without SNI (Server Name Indication)",
+        "description": "Detects SSL connections that do not include an SNI, which is unusual for most modern clients and may indicate obfuscation or non-browser use.",
+        "severity": "medium",
+        "conditions": [
+          {
+            "field": "server_name",
+            "operator": "is_empty",
+            "description": "Missing SNI value in SSL handshake"
+          },
+          {
+            "field": "version",
+            "operator": "in",
+            "value": ["TLSv1.2", "TLSv1.3"],
+            "description": "Modern TLS version without SNI is suspicious"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "files.LOG": [
+      {
+        "name": "Unexpected MIME Types (Executable/Script Files)",
+        "description": "Flags MIME types that are rare or highly suspicious in your environment (e.g., .exe, .zip, .vbs, .scr, ocsp-request).",
+        "severity": "high",
+        "conditions": [
+          {"field": "mime_type", "operator": "in", "value": [
+            "application/x-msdownload", "application/x-sh", "application/x-executable",
+            "application/zip", "application/x-zip-compressed",
+            "text/x-vbs", "text/javascript", "application/x-shockwave-flash",
+            "application/x-perl", "application/x-dosexec", "application/x-mach-binary",
+            "application/ocsp-request"
+          ]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Abnormal File Sizes or Missing Bytes",
+        "description": "Identifies files with unusually large or small sizes, or those with missing/overflowed bytes.",
+        "severity": "medium",
+        "conditions": [
+          {"or": [
+            {"field": "total_bytes", "operator": ">=", "value": 104857600, "description": "Very large file (100MB+)"},
+            {"field": "missing_bytes", "operator": ">", "value": 0},
+            {"field": "overflow_bytes", "operator": ">", "value": 0}
+          ]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "File Transfer Timeout",
+        "description": "Flags sessions where file extraction timed out.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "timedout", "operator": "==", "value": true}
+        ],
+        "action": "alert"
+      }
+    ],
+    "ftp.LOG": [
+      {
+        "name": "Suspicious File Upload/Download by Unknown User (Anonymous)",
+        "description": "Detects anonymous FTP access, especially if writing files.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "user", "operator": "in", "value": ["anonymous", "ftp"]},
+          {"field": "arg", "operator": "contains_any", "value": ["STOR", "PUT", "APPE", "MKD"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Rare or Malicious FTP Commands",
+        "description": "Monitors for rare or suspicious FTP commands (e.g., SITE, MKD, PORT, XPWD).",
+        "severity": "high",
+        "conditions": [
+          {"field": "arg", "operator": "contains_any", "value": ["SITE EXEC", "SITE CHMOD", "SITE CPFR", "SITE CPTJ", "SITE REXT", "SITE PSWD", "XPWD", "QUOTE USER", "QUOTE PASS"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Anomalous FTP Reply Codes (Client Errors)",
+        "description": "Monitors for unusual or error-prone reply codes (e.g., many 530, 550, or 5xx errors).",
+        "severity": "medium",
+        "conditions": [
+          {"field": "reply_code", "operator": ">=", "value": 500},
+          {"field": "reply_code", "operator": "<=", "value": 599}
+        ],
+        "action": "alert"
+      }
+    ],
+    "http.LOG": [
+      {
+        "name": "Rare HTTP Methods",
+        "description": "Spots unusual HTTP methods (e.g., PUT, DELETE, OPTIONS, or non-standard methods).",
+        "severity": "medium",
+        "conditions": [
+          {"field": "method", "operator": "in", "value": ["PUT", "DELETE", "OPTIONS", "TRACE", "CONNECT", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "PATCH"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Data Exfiltration via Large POST",
+        "description": "Detects unusually large POST requests, indicating potential data exfiltration.",
+        "severity": "high",
+        "conditions": [
+          {"field": "method", "operator": "==", "value": "POST"},
+          {"field": "request_body_len", "operator": ">=", "value": 1048576, "description": "1MB or more in POST body"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "HTTP over Non-Standard Ports",
+        "description": "Identifies HTTP traffic on unusual ports (e.g., 4444, 8080, or 53).",
+        "severity": "low",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "in", "value": [4444, 8080, 53, 8000, 8001]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Suspicious URI Paths (Known Malicious/Admin)",
+        "description": "Detects hidden admin pages, C2 commands, encoded payloads, or LFI/RFI attacks.",
+        "severity": "high",
+        "conditions": [
+          {"field": "uri", "operator": "contains_any", "value": [
+            "/admin/", "/manager/", "/wp-admin/", "/phpmyadmin/", "/cmd.exe", "/etc/passwd",
+            "/c2/", "/beacon/", "/upload.php", "/shell.php",
+            "../", "%2e%2e%2f", "/proc/self/cwd"
+          ]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Suspicious HTTP User-Agent Strings",
+        "description": "Detects user agents used by common reconnaissance or automation tools like sqlmap, curl, or python scripts.",
+        "severity": "medium",
+        "conditions": [
+          {
+            "field": "user_agent",
+            "operator": "contains_any",
+            "value": [
+              "sqlmap", "curl", "python-requests", "nmap", "masscan", "fuzz", "nikto", "dirb", "hydra"
+            ]
+          }
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Scanners or Broken Bots (Many 404s)",
+        "description": "Identifies many 404s from a single source, suggesting automated scanning.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "status_code", "operator": "==", "value": 404},
+          {"aggregate": {
+            "over_period": "60s",
+            "group_by": "id.orig_h",
+            "count": "*",
+            "operator": ">=", "value": 20, "description": "20+ 404s from same host in 60s"
+          }}
+        ],
+        "action": "alert"
+      }
+    ],
+    "kerberos.LOG": [
+      {
+        "name": "Authentication Failures from New Hosts (Known Errors)",
+        "description": "Identifies common Kerberos error messages like KDC_ERR_S_PRINCIPAL_UNKNOWN or KDC_ERR_PREAUTH_FAILED.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "success", "operator": "==", "value": false},
+          {"field": "error_msg", "operator": "in", "value": ["KDC_ERR_S_PRINCIPAL_UNKNOWN", "KDC_ERR_PREAUTH_FAILED", "KDC_ERR_C_PRINCIPAL_UNKNOWN", "KDC_ERR_WRONG_REALM"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Requests for Rare or Suspicious SPNs (Known Bad)",
+        "description": "Identifies rare or non-standard SPNs (e.g., http/legacyapp) that could be targets of Kerberoasting.",
+        "severity": "high",
+        "conditions": [
+          {"field": "service", "operator": "contains_any", "value": ["http/", "mssql/", "cifs/", "host/", "restricted/", "legacyapp/", "sqlsvc/", "tgs/"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Suspicious Ticket Lifetimes (Too Long)",
+        "description": "Detects very long ticket durations, which could indicate misuse.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "till", "operator": ">", "value": "CURRENT_TIMESTAMP + 7 days", "description": "Ticket valid for more than 7 days"}
+        ],
+        "action": "alert"
+      }
+    ],
+    "syslog.LOG": [
+      {
+        "name": "Syslog on Non-Standard Ports",
+        "description": "Flags syslog communication not using typical ports (e.g., 514 for UDP/TCP).",
+        "severity": "low",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [514, 6514]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "snmp.LOG": [
+      {
+        "name": "Unauthorized SNMP Community Strings (Common Defaults)",
+        "description": "Alerts on new or rare community strings (especially weak ones like 'public', 'private'). Requires a whitelist of approved community strings.",
+        "severity": "high",
+        "conditions": [
+          {"field": "community", "operator": "in", "value": ["public", "private", "cisco", "root", "admin", "snmp", "default"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "SNMP Set Requests from Unexpected Sources",
+        "description": "Alerts when SNMP SET operations are observed from clients that normally don't perform writes.",
+        "severity": "high",
+        "conditions": [
+          {"field": "set_requests", "operator": ">", "value": 0},
+          {"field": "id.orig_h", "operator": "not in", "value": ["your_approved_ncm_ip", "your_approved_monitoring_server_ip"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "SNMP Requests to Non-Standard Ports",
+        "description": "Flags SNMP requests not going to standard ports (161/162).",
+        "severity": "low",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [161, 162]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "ntp.LOG": [
+      {
+        "name": "Rare or Malformed NTP Version/Mode Usage (Deprecated)",
+        "description": "Detects the use of deprecated versions (v1, v2) or unexpected NTP modes.",
+        "severity": "medium",
+        "conditions": [
+          {"or": [
+            {"field": "version", "operator": "in", "value": [1, 2]},
+            {"field": "mode", "operator": "not in", "value": [3, 4]}
+          ]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Outlier Stratum Values (Known Bad)",
+        "description": "Flags very high stratum values, indicating a less reliable time source.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "stratum", "operator": ">", "value": 15, "description": "Stratum 16+ indicates unsynchronized"}
+        ],
+        "action": "alert"
+      }
+    ],
+    "mysql.LOG": [
+      {
+        "name": "Rare or Suspicious Database Commands (Known Malicious)",
+        "description": "Alerts when known malicious or highly destructive queries are issued (e.g., drop, load data infile, outfile).",
+        "severity": "high",
+        "conditions": [
+          {"field": "cmd", "operator": "in", "value": ["drop", "load data", "outfile", "shutdown", "create user", "grant", "revoke"]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "High Volume Data Retrieval (Large Response Size)",
+        "description": "Spots clients requesting an unusually large data volume in a single response.",
+        "severity": "high",
+        "conditions": [
+          {"field": "response_size", "operator": ">=", "value": 1048576, "description": "1MB+ response size"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "MySQL over Unusual Ports",
+        "description": "Detects MySQL traffic not on port 3306.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [3306]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "ldap.LOG": [
+      {
+        "name": "Rare or Suspicious LDAP Operations (Known Destructive)",
+        "description": "Detects rare or potentially destructive LDAP operations.",
+        "severity": "high",
+        "conditions": [
+          {"field": "opcode", "operator": "in", "value": ["add", "delete", "modify", "rename", "modify_dn", "unbind"]},
+          {"field": "result_code", "operator": "==", "value": 0, "description": "Successful operation"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "LDAP Bind Anomalies (Authentication Failures)",
+        "description": "Tracks result codes indicating failed binds, unknown users, authentication issues.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "opcode", "operator": "==", "value": "bind"},
+          {"field": "result_code", "operator": "not in", "value": [0, 1, 14, 91], "description": "Successful or expected result codes (0=success, 1=operationsError, 14=strongAuthRequired, 91=connectError). Adjust as needed."}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "LDAP Communication on Unexpected Ports",
+        "description": "Detects traffic not on standard LDAP ports (389, 636).",
+        "severity": "low",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [389, 636]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "ldapsearch.LOG": [
+      {
+        "name": "Access to LDAP Over Unusual Ports",
+        "description": "Detects LDAP traffic on non-standard ports (not 389/636).",
+        "severity": "low",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [389, 636]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Suspicious LDAP Search Scopes (Wide Scope)",
+        "description": "Identifies abnormal scope usage (e.g., many subtree queries) which can indicate enumeration.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "scope", "operator": "==", "value": "subtree"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Abnormal Dereferencing Behavior (Always Deref)",
+        "description": "Tracks aggressive dereference settings (e.g., always).",
+        "severity": "medium",
+        "conditions": [
+          {"field": "deref", "operator": "==", "value": "always"}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Enumeration via Specific Attributes (High-Risk)",
+        "description": "Detects queries for high-risk or rarely-requested LDAP attributes.",
+        "severity": "high",
+        "conditions": [
+          {"field": "attributes", "operator": "contains_any", "value": [
+            "sAMAccountName", "userAccountControl", "objectSid", "distinguishedName",
+            "memberOf", "adminCount", "primaryGroupID", "servicePrincipalName",
+            "dNSHostName", "msDS-SupportedEncryptionTypes"
+          ]}
+        ],
+        "action": "alert"
+      },
+      {
+        "name": "Suspicious or Broad Search Filters (Weak Filters)",
+        "description": "Detects overly broad or rare search filters that might be enumeration attempts.",
+        "severity": "high",
+        "conditions": [
+          {"field": "filter", "operator": "in", "value": ["(objectClass=*)", "(&)"]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "known_service.LOG": [
+      {
+        "name": "Services Appearing on Uncommon Ports",
+        "description": "Detects services running on non-standard ports (e.g., HTTP on port 2222). Requires a mapping of (service, expected_ports).",
+        "severity": "medium",
+        "conditions": [
+          {"or": [
+            {"and": [
+              {"field": "service", "operator": "==", "value": "http"},
+              {"field": "port_proto", "operator": "not in", "value": ["80/tcp", "443/tcp", "8080/tcp"]}
+            ]},
+            {"and": [
+              {"field": "service", "operator": "==", "value": "ssh"},
+              {"field": "port_proto", "operator": "not in", "value": ["22/tcp"]}
+            ]},
+            {"and": [
+              {"field": "service", "operator": "==", "value": "rdp"},
+              {"field": "port_proto", "operator": "not in", "value": ["3389/tcp"]}
+            ]},
+            {"and": [
+              {"field": "service", "operator": "==", "value": "smb"},
+              {"field": "port_proto", "operator": "not in", "value": ["445/tcp", "139/tcp"]}
+            ]}
+          ]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "ssl.LOG": [
+      {
+        "name": "SSL/TLS Without SNI (Server Name Indication)",
+        "description": "Detects SSL connections that do not include an SNI, which is unusual for most modern clients and may indicate obfuscation or non-browser use.",
+        "severity": "medium",
+        "conditions": [
+          {
+            "field": "server_name",
+            "operator": "is_empty",
+            "description": "Missing SNI value in SSL handshake"
+          },
+          {
+            "field": "version",
+            "operator": "in",
+            "value": ["TLSv1.2", "TLSv1.3"],
+            "description": "Modern TLS version without SNI is suspicious"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "weird.LOG": [
+      {
+        "name": "Unusual Protocol Behavior",
+        "description": "Detects unusual protocol behavior that Zeek has flagged as weird.",
+        "severity": "medium",
+        "conditions": [
+          {
+            "field": "name",
+            "operator": "not in",
+            "value": ["empty_connection", "inconsistent_origin", "missing_hook"],
+            "description": "Exclude common benign weird events"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "x509.LOG": [
+      {
+        "name": "Self-Signed or Malicious CA",
+        "description": "Detects certificates issued by untrusted, unknown, or self-signed Certificate Authorities (CAs).",
+        "severity": "high",
+        "conditions": [
+          {"field": "issuer", "operator": "not in", "value": ["/C=US/O=Let's Encrypt/CN=R3", "/C=US/O=DigiCert Inc/OU=www.digicert.com/CN=DigiCert Global Root G2"]},
+          {"field": "subject", "operator": "==", "field": "issuer", "description": "Self-signed certificate where subject equals issuer"}
+        ],
+        "action": "alert"
+      }
+    ],
+    "pe.LOG": [
+      {
+        "name": "Suspicious PE File Characteristics",
+        "description": "Detects PE files with suspicious characteristics.",
+        "severity": "high",
+        "conditions": [
+          {
+            "field": "subsystem",
+            "operator": "in",
+            "value": [1, 2],
+            "description": "Native or GUI subsystem"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "tunnel.LOG": [
+      {
+        "name": "Rare Tunnel Type Detected",
+        "description": "Detects unusual encapsulation methods.",
+        "severity": "high",
+        "conditions": [
+          {"field": "tunnel_type", "operator": "in", "value": ["IPIP", "VXLAN", "L2TP", "GRE", "SSTP", "PPTP", "SoftEther", "OpenVPN"]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "stats.LOG": [
+      {
+        "name": "Unusual Statistics",
+        "description": "Detects unusual statistical patterns.",
+        "severity": "low",
+        "conditions": [
+          {
+            "field": "name",
+            "operator": "contains",
+            "value": "error",
+            "description": "Error-related statistics"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "ntlm.LOG": [
+      {
+        "name": "Brute Force or Credential Stuffing (Failed Logins)",
+        "description": "Detects multiple failed logins from one host using different usernames.",
+        "severity": "high",
+        "conditions": [
+          {"field": "success", "operator": "==", "value": false},
+          {"aggregate": {
+            "over_period": "60s",
+            "group_by": "id.orig_h",
+            "count_unique": "username",
+            "operator": ">=", "value": 5, "description": "5+ unique usernames from same host in 60s"
+          }}
+        ],
+        "action": "alert"
+      }
+    ],
+    "mysql.LOG": [
+      {
+        "name": "Rare or Suspicious Database Commands",
+        "description": "Alerts when known malicious or highly destructive queries are issued.",
+        "severity": "high",
+        "conditions": [
+          {"field": "cmd", "operator": "in", "value": ["drop", "load data", "outfile", "shutdown", "create user", "grant", "revoke"]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "mqtt_connect.LOG": [
+      {
+        "name": "MQTT on Non-Standard Ports",
+        "description": "Detects MQTT traffic on non-standard ports.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [1883, 8883]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "smb_mapping.LOG": [
+      {
+        "name": "SMB Mapping Anomalies",
+        "description": "Detects unusual SMB mapping behavior.",
+        "severity": "medium",
+        "conditions": [
+          {
+            "field": "share_type",
+            "operator": "in",
+            "value": ["DISK", "PRINTER"],
+            "description": "Standard share types"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "files.LOG": [
+      {
+        "name": "Unexpected MIME Types (Executable/Script Files)",
+        "description": "Flags MIME types that are rare or highly suspicious in your environment.",
+        "severity": "high",
+        "conditions": [
+          {"field": "mime_type", "operator": "in", "value": [
+            "application/x-msdownload", "application/x-sh", "application/x-executable",
+            "application/zip", "application/x-zip-compressed",
+            "text/x-vbs", "text/javascript", "application/x-shockwave-flash",
+            "application/x-perl", "application/x-dosexec", "application/x-mach-binary",
+            "application/ocsp-request"
+          ]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "smtp.LOG": [
+      {
+        "name": "SMTP Beaconing or Exfiltration",
+        "description": "Detects internal hosts sending mail to rare or external servers.",
+        "severity": "high",
+        "conditions": [
+          {"field": "local_orig", "operator": "==", "value": "T"},
+          {"field": "local_resp", "operator": "==", "value": "F"},
+          {"field": "id.resp_h", "operator": "not in", "value": ["your_approved_external_mail_server1.com", "your_approved_external_mail_server2.com"]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "snmp.LOG": [
+      {
+        "name": "Unauthorized SNMP Community Strings",
+        "description": "Alerts on new or rare community strings (especially weak ones like 'public', 'private').",
+        "severity": "high",
+        "conditions": [
+          {"field": "community", "operator": "in", "value": ["public", "private", "cisco", "root", "admin", "snmp", "default"]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "ssh.LOG": [
+      {
+        "name": "SSH on Non-Standard Ports",
+        "description": "Identifies SSH servers running on ports other than 22.",
+        "severity": "medium",
+        "conditions": [
+          {"field": "id.resp_p", "operator": "not in", "value": [22]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "dpd.LOG": [
+      {
+        "name": "Protocol Mismatch (Application vs. Port)",
+        "description": "Detects when the identified application-layer protocol does not match the expected port.",
+        "severity": "high",
+        "conditions": [
+          {"or": [
+            {"and": [
+              {"field": "analyzer", "operator": "==", "value": "http"},
+              {"field": "id.resp_p", "operator": "not in", "value": [80, 8080]}
+            ]},
+            {"and": [
+              {"field": "analyzer", "operator": "==", "value": "ssl"},
+              {"field": "id.resp_p", "operator": "not in", "value": [443, 8443]}
+            ]}
+          ]}
+        ],
+        "action": "alert"
+      }
+    ],
+    "conn-summary.LOG": [
+      {
+        "name": "Unusual Connection Summary",
+        "description": "Detects unusual connection summary patterns.",
+        "severity": "medium",
+        "conditions": [
+          {
+            "field": "conn_count",
+            "operator": ">=",
+            "value": 1000,
+            "description": "High connection count"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "capture_loss.LOG": [
+      {
+        "name": "Capture Loss Detected",
+        "description": "Detects packet capture loss which may indicate monitoring evasion.",
+        "severity": "high",
+        "conditions": [
+          {
+            "field": "ts",
+            "operator": ">",
+            "value": 0,
+            "description": "Any capture loss is suspicious"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "known_hosts.LOG": [
+      {
+        "name": "Unknown Host Detected",
+        "description": "Detects hosts that are not in the known hosts list.",
+        "severity": "medium",
+        "conditions": [
+          {
+            "field": "host",
+            "operator": "not in",
+            "value": ["localhost", "127.0.0.1"],
+            "description": "Exclude localhost"
+          }
+        ],
+        "action": "alert"
+      }
+    ],
+    "radius.LOG": [
+      {
+        "name": "RADIUS Authentication Failures",
+        "description": "Detects multiple RADIUS authentication failures.",
+        "severity": "medium",
+        "conditions": [
+          {
+            "field": "result",
+            "operator": "==",
+            "value": "failure",
+            "description": "Failed authentication"
+          }
+        ],
+        "action": "alert"
+      }
+    ]
+  }
+} 
