@@ -39,7 +39,12 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+# Globale, wiederverwendbare UTC-Helper
+def utc_ts() -> float:
+    return datetime.now(timezone.utc).timestamp()
 
+def utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 class YAMLRulesEngine:
     """
     Lädt rules.yaml, wendet Row- und Builtin-Regeln pro Protokoll an und pflegt eine kleine SQLite-State-DB,
@@ -207,29 +212,28 @@ class YAMLRulesEngine:
 
         src = getattr(self, "_current_source", "live")
 
-        # Spalten holen
+        # Spalten beziehen und typenrobust casten
         oh = df.get("id.orig_h"); rh = df.get("id.resp_h")
-        rp = pd.to_numeric(df.get("id.resp_p", df.get("resp_p", None)), errors="coerce")
-        pr = df.get("proto")
+        rp = pd.to_numeric(df.get("id.resp_p", df.get("resp_p", None)), errors="coerce").fillna(-1).astype(int)
+        pr = df.get("proto").astype(str).str.lower() if df.get("proto") is not None else None
         ts = pd.to_numeric(df.get("ts", None), errors="coerce")
 
         if oh is None or rh is None or pr is None:
             return
 
-        # Grundmaske
+        # nur lokale Clients? (optional)
         mask = oh.notna() & rh.notna()
-        if "first_seen_only_local_orig" in self.params and self.params.get("first_seen_only_local_orig", True):
+        if self.params.get("first_seen_only_local_orig", True):
             mask &= oh.astype(str).apply(self._in_local_cidrs)
 
-        # Optionales Sampling NUR im TRAINING (entlastet Auto-Whitelist-Aufbau)
+        # Training entlasten (Sampling nur im Training)
         if src == "training":
             rate = float(self.params.get("first_seen_train_sample", 1.0))
-            if 0.0 < rate < 1.0:
-                # zufällig ~rate der Zeilen behalten
-                keep = np.random.random(mask.sum()) < rate
-                tmp_mask = mask.copy()
-                tmp_mask.loc[mask] = keep
-                mask = tmp_mask
+            if 0.0 < rate < 1.0 and mask.any():
+                keep = np.random.random(int(mask.sum())) < rate
+                tmp = mask.copy()
+                tmp.loc[mask] = keep
+                mask = tmp
 
         if not mask.any():
             return
@@ -237,8 +241,8 @@ class YAMLRulesEngine:
         sub = pd.DataFrame({
             "orig_h": oh.astype(str),
             "resp_h": rh.astype(str),
-            "resp_p": rp.fillna(-1).astype(int),
-            "proto":  pr.astype(str).str.lower(),
+            "resp_p": rp.astype(int),
+            "proto":  pr.astype(str),
             "ts":     ts.fillna(self._now_ts())
         })[mask]
 
@@ -247,39 +251,45 @@ class YAMLRulesEngine:
 
         cur = self.db.cursor()
 
-        # Batch-Insert: FIRST SEEN (Primary Key auf (orig_h,resp_h,resp_p,proto))
+        # 1) Einmalige Upserts: Alles in seen_pairs (INSERT OR IGNORE)
         rows = list(sub[["orig_h","resp_h","resp_p","proto","ts"]].itertuples(index=False, name=None))
         cur.executemany(
             "INSERT OR IGNORE INTO seen_pairs(orig_h, resp_h, resp_p, proto, first_seen) VALUES (?,?,?,?,?)",
             rows
         )
 
-        # Nur im LIVE-Modus eventuell Alerts erzeugen:
-        # Für Speed im Training NICHT notwendig – du wolltest ja nur live alarmieren.
+        # 2) Nur im LIVE-Modus: NEUE Keys effizient bestimmen (temp table + LEFT JOIN)
         if src == "live":
-            # Neue Paare seit diesem Batch identifizieren:
-            # Wir nehmen die *nicht vorhandenen* vor dem Insert.
-            # Effizient: Vorab Keys ermitteln und vorhandene abfragen (chunked).
-            keys = list(sub[["orig_h","resp_h","resp_p","proto"]].drop_duplicates().itertuples(index=False, name=None))
-            existing = set()
-            for i in range(0, len(keys), 900):
-                chunk = keys[i:i+900]
-                q = " OR ".join(["(orig_h=? AND resp_h=? AND resp_p=? AND proto=?)"] * len(chunk))
-                params = [v for t in chunk for v in t]
-                cur.execute(f"SELECT orig_h,resp_h,resp_p,proto FROM seen_pairs WHERE {q}", params)
-                for r in cur.fetchall():
-                    existing.add(tuple(r))
+            cur.execute("DROP TABLE IF EXISTS temp_newkeys")
+            cur.execute("""CREATE TEMP TABLE temp_newkeys(
+                orig_h TEXT, resp_h TEXT, resp_p INTEGER, proto TEXT, ts REAL
+            ) WITHOUT ROWID""")
 
-            new_keys = [t for t in keys if t not in existing]
-            if new_keys:
-                # Alert pro *Key* (einmal), ts = minimaler ts des Batches für das Key
-                sub_min_ts = sub.groupby(["orig_h","resp_h","resp_p","proto"])["ts"].min()
-                for (o,r,p,proto) in new_keys:
-                    t = float(sub_min_ts.loc[(o,r,p,proto)])
-                    self._insert_alert(protocol="conn", rule_id="first_seen_pair", severity="low",
-                                       orig_h=o, resp_h=r, resp_p=p, source="live", ts_value=t, is_whitelisted=0)
+            uniq = sub.drop_duplicates(subset=["orig_h","resp_h","resp_p","proto"])
+            cur.executemany(
+                "INSERT INTO temp_newkeys(orig_h, resp_h, resp_p, proto, ts) VALUES (?,?,?,?,?)",
+                list(uniq[["orig_h","resp_h","resp_p","proto","ts"]].itertuples(index=False, name=None))
+            )
+
+            # keys, die in seen_pairs noch nicht existieren
+            cur.execute("""
+                SELECT t.orig_h, t.resp_h, t.resp_p, t.proto, MIN(t.ts)
+                FROM temp_newkeys t
+                LEFT JOIN seen_pairs s
+                  ON s.orig_h=t.orig_h AND s.resp_h=t.resp_h AND s.resp_p=t.resp_p AND s.proto=t.proto
+                WHERE s.orig_h IS NULL
+                GROUP BY t.orig_h, t.resp_h, t.resp_p, t.proto
+            """)
+            new_rows = cur.fetchall()
+
+            for o, r, p, proto, t in new_rows:
+                self._insert_alert(protocol="conn", rule_id="first_seen_pair", severity="low",
+                                   orig_h=o, resp_h=r, resp_p=int(p), source="live", ts_value=float(t), is_whitelisted=0)
+
+            cur.execute("DROP TABLE IF EXISTS temp_newkeys")
 
         self.db.commit()
+
     
     def _whitelist_key(self, rule: dict, row: pd.Series) -> tuple[str, str, str]:
         rid = rule.get("id", rule.get("name", "rule"))
@@ -580,25 +590,55 @@ class YAMLRulesEngine:
 
     # ---------- Builtins (stateful detections) ----------
     def builtin_no_dns_resolution(self, df: pd.DataFrame) -> pd.DataFrame:
-        """conn: IP-Ziel ohne vorherige DNS-Resolution durch selben Client (innerhalb Window)"""
-        if df is None or df.empty: return pd.DataFrame()
+        """conn: IP-Ziel ohne vorherige DNS-Resolution durch selben Client (Window) — gebündelt."""
+        if df is None or df.empty:
+            return pd.DataFrame()
+
         o = df.get("id.orig_h"); r = df.get("id.resp_h")
-        mask = []
-        cur = self.db.cursor()
+        if o is None or r is None:
+            return pd.DataFrame()
+
+        # Nur echte IPs prüfen
+        ok = o.notna() & r.notna()
+        if not ok.any():
+            return pd.DataFrame()
+        sub = df[ok].copy()
+
+        # Zeitfenster
         hours = int(self.params.get("dns_window_hours", 24))
-        cutoff = self._now_ts() - hours*3600
-        for i in df.index:
-            orig = str(o.iloc[i]) if o is not None and pd.notna(o.iloc[i]) else ""
-            rip  = str(r.iloc[i]) if r is not None and pd.notna(r.iloc[i]) else ""
-            if not (orig and rip and self._is_ip(rip)):
-                mask.append(False); continue
-            cur.execute("""SELECT 1 FROM dns_answers WHERE orig_h=? AND answer_ip=? AND ts>=? LIMIT 1""",
-                        (orig, rip, cutoff))
-            have = cur.fetchone() is not None
-            mask.append(not have)
-        m = df[pd.Series(mask, index=df.index)]
-        if not m.empty: m = m.copy(); m["rule"] = "no_dns_resolution"
-        return m
+        cutoff = self._now_ts() - hours * 3600
+
+        # Distinkte Clients
+        origs = sorted(set(sub["id.orig_h"].astype(str).tolist()))
+        if not origs:
+            return pd.DataFrame()
+
+        # Alle DNS-Antworten für diese Clients im Fenster laden (ein Query)
+        cur = self.db.cursor()
+        block = 600
+        have_map = set()  # (orig_h, answer_ip)
+        for i in range(0, len(origs), block):
+            chunk = origs[i:i+block]
+            q = ",".join("?" for _ in chunk)
+            cur.execute(f"SELECT orig_h, answer_ip FROM dns_answers WHERE ts>=? AND orig_h IN ({q})",
+                        (cutoff, *chunk))
+            for oh, ip in cur.fetchall():
+                have_map.add((str(oh), str(ip)))
+
+        # Zeilen markieren, für die (orig_h, resp_h) NICHT in have_map
+        need = []
+        for idx in sub.index:
+            oh, rip = str(sub.at[idx, "id.orig_h"]), str(sub.at[idx, "id.resp_h"])
+            if self._is_ip(rip) and (oh, rip) not in have_map:
+                need.append(idx)
+
+        if not need:
+            return pd.DataFrame()
+
+        hits = sub.loc[need].copy()
+        hits["rule"] = "no_dns_resolution"
+        return hits
+
 
     def builtin_dns_never_used(self) -> pd.DataFrame:
         """DNS zu IPs, die (im Window) nie genutzt wurden -> Alarm aus State (keine Zeilenbasis)"""
@@ -1072,73 +1112,83 @@ class LiveAnomalyDetector:
     
     def read_zeek_log_incremental(self, log_file_path: Path) -> pd.DataFrame:
         """
-        Sehr schneller, inkrementeller Reader:
-        - liest rohe BYTES in großen Chunks (max_bytes_per_pass)
-        - schneidet an der letzten '\n' ab (Rest als Leftover für den nächsten Scan)
-        - parst das TSV vektorisiert via pandas.read_csv (sep='\\t', comment='#')
-        - fällt auf NDJSON zurück, wenn kein '#fields'-Header vorhanden ist
+        Inkrementeller High-throughput-Reader:
+          * liest rohe BYTES (cap via LIVE_MAX_BYTES, default 32MB) ab letzter Position
+          * capped an letzter '\n', Rest wird gepuffert
+          * parst TSV mit pandas (comment='#'), optional mit usecols für weniger I/O
+          * Fallback: NDJSON, falls kein '#fields'
         """
         key = str(log_file_path)
+        proto = log_file_path.stem.lower()
+
+        # (optional) Minimale Spalten pro Protokoll – entlastet Parser und RAM
+        proto_usecols = {
+            "conn": {"ts","id.orig_h","id.resp_h","id.resp_p","proto","service",
+                     "duration","orig_bytes","resp_bytes","orig_pkts","resp_pkts",
+                     "orig_ip_bytes","resp_ip_bytes","conn_state"},
+            "dns":  {"ts","id.orig_h","id.resp_h","qtype_name","answers"},
+            "ssl":  {"ts","id.orig_h","id.resp_h","id.resp_p"},
+            "http": {"ts","id.orig_h","id.resp_h","id.resp_p","method","status_code",
+                     "request_body_len","trans_depth","user_agent","host"},
+            "files":{"ts","analyzers","total_bytes","missing_bytes","extracted_size",
+                     "overflow_bytes","source","mime_type","rx_hosts","sha256"},
+        }
+        want = None  # None = alle
+        if proto in proto_usecols:
+            want = proto_usecols[proto]
+
         try:
-            # --- Rotation / Position ---
             last_pos = self.file_tracker.get_last_position(key)
             size_now = log_file_path.stat().st_size
             if size_now < last_pos:
                 logger.info(f"📄 File {log_file_path.name} appears rotated, resetting position")
                 last_pos = 0
-
             if size_now <= last_pos:
                 return pd.DataFrame()
 
-            # --- Header besorgen (einmalig pro Datei) ---
+            # Header entdecken (und cachen)
             header = self._zeek_headers.get(key)
             if not header:
-                # Kopfbereich schnell scannen
                 with open(log_file_path, "rb") as fh:
-                    head = fh.read(64 * 1024).decode("utf-8", errors="ignore")
-                hdr = None
+                    head = fh.read(64*1024).decode("utf-8", errors="ignore")
                 for line in head.splitlines():
                     if line.startswith("#fields"):
-                        hdr = line.strip().split("\t")[1:]
+                        header = line.strip().split("\t")[1:]
+                        self._zeek_headers[key] = header
                         break
-                if hdr:
-                    self._zeek_headers[key] = hdr
-                    header = hdr
-                else:
-                    header = None  # kein TSV-Header -> evtl. NDJSON
+                if not header:
+                    header = None  # evtl. NDJSON
 
-            # --- Bytes-Chunk lesen ---
+            # Bytes-Chunk ab aktueller Position
             with open(log_file_path, "rb") as fb:
                 fb.seek(last_pos)
                 raw = fb.read(self.max_bytes_per_pass)
                 if not raw:
                     return pd.DataFrame()
 
-            # ggf. Leftover (angefangene Zeile vom letzten Mal) voranstellen
             if key in self._leftover_bytes and self._leftover_bytes[key]:
                 raw = self._leftover_bytes[key] + raw
                 self._leftover_bytes[key] = b""
 
-            # an letzter kompletter Zeile trennen
             cut = raw.rfind(b"\n")
             if cut == -1:
-                # keine vollständige Zeile enthalten -> komplett als Leftover puffern
                 self._leftover_bytes[key] = raw
                 return pd.DataFrame()
 
-            block_bytes = raw[:cut]          # nur vollständige Zeilen
-            leftover   = raw[cut + 1:]       # angefangene letzte Zeile
+            block_bytes = raw[:cut]
+            leftover    = raw[cut+1:]
             self._leftover_bytes[key] = leftover
-
-            # neue Dateiposition = alte Position + konsumierte Bytes
-            new_pos = last_pos + len(block_bytes) + 1  # +1 für abgeschnittenes '\n'
+            new_pos = last_pos + len(block_bytes) + 1
             self.file_tracker.update_position(key, new_pos)
 
-            # --- Parsing ---
             text = block_bytes.decode("utf-8", errors="ignore")
+
             if header:
-                # TSV schnell parsen
-                # names=header, header=None -> keine Headerzeile im Block erwartet
+                # Optional: usecols nur, wenn es diese Spalten überhaupt gibt
+                usecols = None
+                if want:
+                    usecols = [c for c in header if c in want] or None
+
                 df = pd.read_csv(
                     io.StringIO(text),
                     sep="\t",
@@ -1148,15 +1198,16 @@ class LiveAnomalyDetector:
                     engine="c",
                     dtype=str,
                     na_filter=False,
+                    usecols=usecols
                 )
                 logger.info(f"📖 Read {len(df)} new lines from {log_file_path.name}"
-                            f"{' (capped, more next scan)' if (last_pos + len(raw)) < size_now else ''}")
+                            f"{' (capped)' if (new_pos < size_now) else ''}")
                 return df
 
-            # Fallback NDJSON, falls kein #fields (selten)
+            # Fallback: NDJSON
             df_json = self._parse_ndjson_chunk(text)
             if not df_json.empty:
-                for c in ("id.resp_p", "resp_p", "id.orig_p", "orig_p"):
+                for c in ("id.resp_p","resp_p","id.orig_p","orig_p"):
                     if c in df_json.columns:
                         df_json[c] = pd.to_numeric(df_json[c], errors="coerce")
                 logger.info(f"📖 Read {len(df_json)} new JSON lines from {log_file_path.name}")
@@ -1549,12 +1600,7 @@ class LiveAnomalyDetector:
             return features_df[common_features]
         else:
             return pd.DataFrame()
-    @staticmethod    
-    def utc_iso():
-        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    @staticmethod 
-    def utc_ts():
-        return datetime.now(timezone.utc).timestamp()
+    
     def detect_anomalies(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
         """
         Detect anomalies in the data using trained models (+ rules, metrics, retrain).
@@ -1795,7 +1841,7 @@ class LiveDriftMonitor:
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.cur = self.db.cursor()
         self.cur.execute("""CREATE TABLE IF NOT EXISTS metrics(
-            ts REAL, protocol TEXT, score_if REAL, score_svm REAL, is_anom INTEGER
+            ts REAL, protocol TEXT, score_if REAL, score_svm REAL, is_anomaly INTEGER
         )""")
         self.cur.execute("""CREATE TABLE IF NOT EXISTS control(
             k TEXT PRIMARY KEY, v REAL
@@ -1844,13 +1890,7 @@ class LiveDriftMonitor:
             sign *= -1.0
         p = max(0.0, min(1.0, 1.0 - 2.0*s))
         return d, p
-    @staticmethod    
-    def utc_iso():
-        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    @staticmethod 
-    def utc_ts():
-        return datetime.now(timezone.utc).timestamp()
-        
+    
     def log_batch(self, protocol, scores_if, scores_svm, anomalies_mask, ts_series=None):
         
         now = utc_iso()
