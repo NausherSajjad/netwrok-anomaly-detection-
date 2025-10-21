@@ -14,6 +14,8 @@ params:
   local_cidrs: ["10.0.0.0/18","192.168.10.0/24","172.16.0.0/18"]
   first_seen_only_local_orig: true 
   first_seen_train_sample: 1
+  dns_window_hours: 24
+  state_window_hours: 48
   # Bekannte Ports (für "unknown ports")
   known_ports: [53,80,123,443,22,25,110,143,995,993,3306,5432,3389,445,139,20,21,8080,8443]
 
@@ -33,17 +35,7 @@ params:
   alerts:
     store_alerts: true
     suppress_whitelisted: true
-  retrain:
-    enable: true
-    window_days: 10
-    cooldown_hours: 12
-    check_every_batches: 10
-    min_samples_24h: 5000
-    anomaly_rate_24h_threshold: 0.02
-    anomaly_rate_multiplier: 2.0
-    ks_alpha: 0.01
-    ks_min_D: 0.20
-    sample_per_batch: 1000
+
 rules:
   # -------- conn --------
   - id: long_connections
