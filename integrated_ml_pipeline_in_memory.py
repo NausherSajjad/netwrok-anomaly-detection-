@@ -306,7 +306,29 @@ class IntegratedMLPipeline:
 
         all_logs = sorted(set(root_logs + current_logs + date_logs))
         return all_logs
-
+    @staticmethod
+    def _flatten_zeek_json(self, obj: dict) -> dict:
+        flat = {}
+        for k, v in obj.items():
+            if isinstance(v, dict):
+                for sk, sv in v.items():
+                    flat[f"{k}.{sk}"] = sv
+            else:
+                flat[k] = v
+        return flat
+    @staticmethod
+    def _parse_ndjson_chunk(self, text: str) -> pd.DataFrame:
+        recs = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+                recs.append(self._flatten_zeek_json(obj))
+            except Exception:
+                continue
+        return pd.DataFrame.from_records(recs)
     # ---------- Read one Zeek log file (full -> DataFrame, robust header parsing) ----------
     @staticmethod
     def _read_zeek_log(log_file_path: Path, chunk_lines: int = 100_000) -> pd.DataFrame:
