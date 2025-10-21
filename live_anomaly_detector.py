@@ -12,6 +12,7 @@ Usage:
 """
 
 import os
+import io
 import sys
 import json
 import logging
@@ -23,12 +24,12 @@ import pickle
 import argparse
 import time
 import hashlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import threading
 import gzip
 import re
 import yaml, sqlite3, ipaddress, hashlib
-
+from joblib import load as joblib_load  
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -154,7 +155,8 @@ class YAMLRulesEngine:
     # ---------- Helpers ----------
     @staticmethod
     def _now_ts():
-        return datetime.utcnow().timestamp()
+        # UTC ohne Deprecation-Warnung und ohne NameError
+        return datetime.now(timezone.utc).timestamp()
 
     def _insert_alert(self, protocol, rule_id, severity, orig_h, resp_h, resp_p, source, ts_value=None, is_whitelisted=0):
         now = ts_value if ts_value is not None else self._now_ts()
@@ -868,111 +870,307 @@ class FileTracker:
         self.processed_files["file_positions"][file_path] = new_position
         self._save_tracker()
 
+
 class LiveAnomalyDetector:
-    """
-    Live anomaly detection system that monitors for new logs and processes them.
-    """
-    
-    def __init__(self, current_dir: str, models_dir: str, out_dir: str | None = None):
-        """Initialize the live detector."""
+    def __init__(
+        self,
+        current_dir: str,           # z.B. "standalone_training"
+        models_dir: str,            # "standalone_training/trained_models"
+        out_dir: str | None = None, # optional; default = current_dir/detection_results
+        *,
+        rules_engine=None,
+        rules_path: str | None = None,
+        state_db_path: str | None = None,
+        data_dir: str | None = None,
+    ):
         self.current_dir = Path(current_dir)
-        self.models_dir = Path(models_dir)
+        self.models_dir  = Path(models_dir)
         self.file_tracker = FileTracker()
+        # CSVs & metrics.sqlite nach detection_results/
+        self.out_dir = Path(out_dir) if out_dir else (self.current_dir / "detection_results")
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self._zeek_headers: dict[str, list[str]] = {}
+        self._leftover_bytes: dict[str, bytes] = {}
+        self.max_bytes_per_pass = int(os.getenv("LIVE_MAX_BYTES", str(32 * 1024 * 1024)))  # 32MB/Scan
+        # Wo liegen die Zeek-Logs (für Retrain-Fallback)?
+        self.data_dir = (
+            str(data_dir)
+            or os.getenv("ZEEK_LOG_DIR")
+            or "/usr/local/zeek/logs"
+        )
+        self.max_lines_per_pass = int(os.getenv("LIVE_MAX_LINES_PER_PASS", "100000"))
+        # Modelle laden
         self.models = {}
         self.scalers = {}
         self.feature_columns = {}
         self.load_models()
-        self.out_dir = out_dir
-        self.rules_engine = YAMLRulesEngine(rules_path=args.rules, state_db_path=args.state_db)
-        metrics_db = Path(self.out_dir or self.models_dir) / "metrics.sqlite"
-        self.drift = LiveDriftMonitor(str(metrics_db), params=getattr(self.rules_engine, "params", {}))
+
+        # Rules-Engine: nehmen, was du übergibst, oder selber bauen
+        if rules_engine is not None:
+            self.rules_engine = rules_engine
+            self.rules_path = getattr(self.rules_engine, "rules_path", None) or "rules.yaml"
+        else:
+            rp  = rules_path or str(self.current_dir / "rules.yaml")
+            sdb = state_db_path or str(self.models_dir / "live_state.sqlite")
+            self.rules_engine = YAMLRulesEngine(rules_path=rp, state_db_path=sdb)
+            try:
+                self.rules_engine.rules_path = rp
+            except Exception:
+                pass
+            self.rules_path = rp
+
+        # Drift-Monitor
+        params = getattr(self.rules_engine, "params", {}) if self.rules_engine else {}
+        metrics_db = self.out_dir / "metrics.sqlite"
+        self.drift = LiveDriftMonitor(str(metrics_db), params=params)
+
+        # optional: merken, wo die live_state.sqlite liegt (für Fallback)
+        self.state_db_path = getattr(self.rules_engine, "state_db_path", None) \
+                             if hasattr(self.rules_engine, "state_db_path") else str(self.models_dir / "live_state.sqlite")
+
+    # --- NDJSON helpers (inside LiveAnomalyDetector) ---
+    def _flatten_zeek_json(self, obj: dict) -> dict:
+        """Flacht Zeek-JSON (verschachtelte id.{orig_h,...}) in flache Spalten ab."""
+        flat = {}
+        for k, v in obj.items():
+            if isinstance(v, dict):
+                for sk, sv in v.items():
+                    flat[f"{k}.{sk}"] = sv
+            else:
+                flat[k] = v
+        return flat
+
+    def _parse_ndjson_chunk(self, text: str) -> pd.DataFrame:
+        """Parst einen Textblock mit NDJSON-Zeilen (Zeek JSON Logs)."""
+        recs = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+                recs.append(self._flatten_zeek_json(obj))
+            except Exception:
+                continue
+        return pd.DataFrame.from_records(recs)
+
+    def _get_zeek_header_for_file(self, log_file_path: Path) -> list[str]:
+        """
+        Liest (und cached) die #fields-Zeile vom Dateianfang.
+        """
+        key = str(log_file_path)
+        if key in self._zeek_headers and self._zeek_headers[key]:
+            return self._zeek_headers[key]
+
+        try:
+            with open(log_file_path, "r", encoding="utf-8", errors="ignore") as f:
+                for _ in range(200):  # genug für Zeek-Headerblock
+                    line = f.readline()
+                    if not line:
+                        break
+                    if line.startswith("#fields"):
+                        header = line.strip().split("\t")[1:]
+                        self._zeek_headers[key] = header
+                        return header
+        except Exception:
+            pass
+
+        self._zeek_headers[key] = []
+        return []
+
+    def _parse_tsv_lines(self, lines: list[str], header: list[str]) -> pd.DataFrame:
+        """
+        Baut ein DataFrame aus TSV-Zeilen mit Padd/Trim wie in deinem Trainingsreader.
+        """
+        if not lines or not header:
+            return pd.DataFrame(columns=header or [])
+        H = len(header)
+        rows = []
+        for ln in lines:
+            if not ln or ln.startswith("#"):
+                continue
+            row = ln.rstrip("\n").split("\t")
+            if len(row) == 1 and row[0] == "":
+                continue
+            if len(row) < H:
+                row += [""] * (H - len(row))
+            elif len(row) > H:
+                row = row[:H]
+            rows.append(row)
+        if not rows:
+            return pd.DataFrame(columns=header)
+        return pd.DataFrame(rows, columns=header)
+
+    def _flatten_zeek_json(self, obj: dict) -> dict:
+        flat = {}
+        for k, v in obj.items():
+            if isinstance(v, dict):
+                for sk, sv in v.items():
+                    flat[f"{k}.{sk}"] = sv
+            else:
+                flat[k] = v
+        return flat
+
+    def _parse_ndjson_chunk(self, text: str) -> pd.DataFrame:
+        recs = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+                recs.append(self._flatten_zeek_json(obj))
+            except Exception:
+                continue
+        return pd.DataFrame.from_records(recs)
+
+
     def load_models(self):
-        """Load all trained models."""
+        """Load all trained models (joblib first, fallback pickle)."""
         logger.info("📖 Loading trained models...")
-        
-        model_files = list(self.models_dir.glob('*_models.pkl'))
+        self.models.clear()
+
+        model_files = sorted(self.models_dir.glob("*_models.pkl"))
         if not model_files:
             logger.error("❌ No trained models found!")
             return
-        
+
         for model_file in model_files:
             try:
-                with open(model_file, 'rb') as f:
-                    model_data = pickle.load(f)
-                
-                protocol = model_data['protocol']
+                try:
+                    model_data = joblib_load(model_file)
+                except Exception as e1:
+                    # Fallback: einige sehr alte Artefakte waren ungezipptes pickle
+                    import pickle
+                    with open(model_file, "rb") as f:
+                        model_data = pickle.load(f)
+                protocol = str(model_data.get("protocol") or model_file.stem.replace("_models", "")).lower()
+
+                iso = model_data.get("isolation_forest")
+                oc  = model_data.get("one_class_svm") or model_data.get("oneclass_svm")  # kompatibel zu altem Key
+                sc  = model_data.get("scaler")
+                feats = model_data.get("feature_columns") or []
+                ntrain = model_data.get("training_samples", None)
+
+                if iso is None or oc is None or sc is None or not feats:
+                    raise ValueError("model bundle missing required keys (iso/oc/scaler/feature_columns)")
+
                 self.models[protocol] = {
-                    'isolation_forest': model_data['isolation_forest'],
-                    'one_class_svm': model_data['one_class_svm'],
-                    'scaler': model_data['scaler'],
-                    'feature_columns': model_data['feature_columns'],
-                    'training_samples': model_data['training_samples']
+                    "isolation_forest": iso,
+                    "one_class_svm": oc,
+                    "scaler": sc,
+                    "feature_columns": feats,
+                    "training_samples": ntrain,
                 }
-                
-                logger.info(f"✅ Loaded model for {protocol} ({model_data['training_samples']} training samples)")
-                
+                logger.info(f"✅ Loaded model for {protocol} "
+                            f"({ntrain if ntrain is not None else 'n/a'} training samples)")
             except Exception as e:
                 logger.error(f"❌ Error loading model {model_file}: {e}")
-        
+
         logger.info(f"📊 Loaded {len(self.models)} models")
+
     
     def read_zeek_log_incremental(self, log_file_path: Path) -> pd.DataFrame:
         """
-        Read only new lines from a Zeek log file and return a DataFrame.
-        Uses line position tracking to avoid re-reading already processed lines.
+        Sehr schneller, inkrementeller Reader:
+        - liest rohe BYTES in großen Chunks (max_bytes_per_pass)
+        - schneidet an der letzten '\n' ab (Rest als Leftover für den nächsten Scan)
+        - parst das TSV vektorisiert via pandas.read_csv (sep='\\t', comment='#')
+        - fällt auf NDJSON zurück, wenn kein '#fields'-Header vorhanden ist
         """
+        key = str(log_file_path)
         try:
-            file_path_str = str(log_file_path)
-            last_position = self.file_tracker.get_last_position(file_path_str)
-            
-            # Get current file size
-            current_size = log_file_path.stat().st_size
-            
-            # If file is smaller than last position, it might have been rotated
-            if current_size < last_position:
-                logger.info(f"📄 File {log_file_path.name} appears to have been rotated, resetting position")
-                last_position = 0
-            
-            # If no new content, return empty DataFrame
-            if current_size <= last_position:
+            # --- Rotation / Position ---
+            last_pos = self.file_tracker.get_last_position(key)
+            size_now = log_file_path.stat().st_size
+            if size_now < last_pos:
+                logger.info(f"📄 File {log_file_path.name} appears rotated, resetting position")
+                last_pos = 0
+
+            if size_now <= last_pos:
                 return pd.DataFrame()
-            
-            # Read only new lines
-            new_lines = []
-            header_line = ""
-            
-            with open(log_file_path, 'r', encoding='utf-8') as f:
-                # Seek to last processed position
-                f.seek(last_position)
-                
-                for line_num, line in enumerate(f, start=1):
-                    if line.startswith('#fields'):
-                        header_line = line.strip().split('\t')
-                    elif not line.startswith('#'):
-                        new_lines.append(line.strip().split('\t'))
-                
-                # Update position to current file end
-                new_position = f.tell()
-            
-            if not header_line:
-                logger.warning(f"⚠️ Could not find '#fields' header in {log_file_path.name}")
+
+            # --- Header besorgen (einmalig pro Datei) ---
+            header = self._zeek_headers.get(key)
+            if not header:
+                # Kopfbereich schnell scannen
+                with open(log_file_path, "rb") as fh:
+                    head = fh.read(64 * 1024).decode("utf-8", errors="ignore")
+                hdr = None
+                for line in head.splitlines():
+                    if line.startswith("#fields"):
+                        hdr = line.strip().split("\t")[1:]
+                        break
+                if hdr:
+                    self._zeek_headers[key] = hdr
+                    header = hdr
+                else:
+                    header = None  # kein TSV-Header -> evtl. NDJSON
+
+            # --- Bytes-Chunk lesen ---
+            with open(log_file_path, "rb") as fb:
+                fb.seek(last_pos)
+                raw = fb.read(self.max_bytes_per_pass)
+                if not raw:
+                    return pd.DataFrame()
+
+            # ggf. Leftover (angefangene Zeile vom letzten Mal) voranstellen
+            if key in self._leftover_bytes and self._leftover_bytes[key]:
+                raw = self._leftover_bytes[key] + raw
+                self._leftover_bytes[key] = b""
+
+            # an letzter kompletter Zeile trennen
+            cut = raw.rfind(b"\n")
+            if cut == -1:
+                # keine vollständige Zeile enthalten -> komplett als Leftover puffern
+                self._leftover_bytes[key] = raw
                 return pd.DataFrame()
-            
-            if not new_lines:
-                return pd.DataFrame()
-            
-            # Create DataFrame from new lines only
-            df = pd.DataFrame(new_lines, columns=header_line[1:])
-            
-            # Update tracker with new position
-            self.file_tracker.update_position(file_path_str, new_position)
-            
-            logger.info(f"📖 Read {len(new_lines)} new lines from {log_file_path.name}")
-            return df
-            
+
+            block_bytes = raw[:cut]          # nur vollständige Zeilen
+            leftover   = raw[cut + 1:]       # angefangene letzte Zeile
+            self._leftover_bytes[key] = leftover
+
+            # neue Dateiposition = alte Position + konsumierte Bytes
+            new_pos = last_pos + len(block_bytes) + 1  # +1 für abgeschnittenes '\n'
+            self.file_tracker.update_position(key, new_pos)
+
+            # --- Parsing ---
+            text = block_bytes.decode("utf-8", errors="ignore")
+            if header:
+                # TSV schnell parsen
+                # names=header, header=None -> keine Headerzeile im Block erwartet
+                df = pd.read_csv(
+                    io.StringIO(text),
+                    sep="\t",
+                    header=None,
+                    names=header,
+                    comment="#",
+                    engine="c",
+                    dtype=str,
+                    na_filter=False,
+                )
+                logger.info(f"📖 Read {len(df)} new lines from {log_file_path.name}"
+                            f"{' (capped, more next scan)' if (last_pos + len(raw)) < size_now else ''}")
+                return df
+
+            # Fallback NDJSON, falls kein #fields (selten)
+            df_json = self._parse_ndjson_chunk(text)
+            if not df_json.empty:
+                for c in ("id.resp_p", "resp_p", "id.orig_p", "orig_p"):
+                    if c in df_json.columns:
+                        df_json[c] = pd.to_numeric(df_json[c], errors="coerce")
+                logger.info(f"📖 Read {len(df_json)} new JSON lines from {log_file_path.name}")
+                return df_json
+
+            logger.warning(f"⚠️ Could not parse {log_file_path.name} as TSV (no #fields) or JSON")
+            return pd.DataFrame()
+
         except Exception as e:
             logger.error(f"❌ Error reading log file {log_file_path}: {e}")
             return pd.DataFrame()
+
+
+
     
 
     
@@ -1351,138 +1549,172 @@ class LiveAnomalyDetector:
             return features_df[common_features]
         else:
             return pd.DataFrame()
-    
-    
-    
+    @staticmethod    
+    def utc_iso():
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    @staticmethod 
+    def utc_ts():
+        return datetime.now(timezone.utc).timestamp()
     def detect_anomalies(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
         """
-        Detect anomalies in the data using trained models.
-        - Führt Rules-Engine (live) aus und speichert Rule-Hits (CSV).
-        - Skaliert Features, erzeugt Vorhersagen (IF + OCSVM).
-        - Loggt Scores/Labels in LiveDriftMonitor (downsampled).
-        - Prüft via Monitor auf Drift und stößt ggf. Retrain (Rolling Window) an.
+        Detect anomalies in the data using trained models (+ rules, metrics, retrain).
+        Chunked inference to keep latency low on large batches.
         """
         if df is None or df.empty:
             return pd.DataFrame()
+        protocol = str(protocol).lower()
 
         if protocol not in self.models:
             logger.warning(f"⚠️ No model available for {protocol}")
             return pd.DataFrame()
 
         try:
-            # --- Features extrahieren ---
+            # 1) Rules (live) – post-whitelist CSV
+            if getattr(self, "rules_engine", None) is not None:
+                try:
+                    rule_hits = self.rules_engine.process(protocol, df, source="live")
+                    if rule_hits is not None and not rule_hits.empty:
+                        ts = utc_iso()
+                        out_csv = self.out_dir / f"rules_{protocol}_{ts.replace(':','').replace('-','').replace('Z','')}.csv"
+                        rule_hits.to_csv(out_csv, index=False)
+                        logger.warning(f"🚨 Rules fired for {protocol}: {len(rule_hits)} rows -> {out_csv}")
+                except Exception:
+                    logger.exception(f"[RULES][{protocol}] failed")
+
+            # 2) Features passend zum Modell
             features_df = self.extract_features_for_detection(df, protocol)
             if features_df is None or features_df.empty:
                 logger.warning(f"⚠️ No features extracted for {protocol}")
                 return pd.DataFrame()
 
-            # --- Rules Engine (live) ---
-            if getattr(self, "rules_engine", None) is not None:
-                try:
-                    rule_hits = self.rules_engine.process(protocol, df, source="live")
-                    if isinstance(rule_hits, pd.DataFrame) and not rule_hits.empty:
-                        ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-                        out_path = Path(self.out_dir or ".") / f"rules_{protocol}_{ts}.csv"
-                        rule_hits.to_csv(out_path, index=False)
-                        logger.warning(f"🚨 Rules fired for {protocol}: {len(rule_hits)} rows (post-whitelist) -> {out_path}")
-                except Exception:
-                    logger.exception(f"[RULES][{protocol}] processing failed")
+            m = self.models[protocol]
+            scaler = m["scaler"]
+            iso    = m["isolation_forest"]
+            oc     = m["one_class_svm"]
+            expected = list(m["feature_columns"])
 
-            # --- Modellteile holen ---
-            model_data = self.models[protocol]
-            scaler     = model_data["scaler"]
-            iso_forest = model_data["isolation_forest"]
-            oc_svm     = model_data["one_class_svm"]
-            expected   = model_data["feature_columns"]
+            for col in expected:
+                if col not in features_df.columns:
+                    features_df[col] = 0.0
+            X = features_df[expected].replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
-            # Erwartete Features sicherstellen (fehlende = 0)
-            missing = [c for c in expected if c not in features_df.columns]
-            for c in missing:
-                features_df[c] = 0.0
-            X = features_df[expected].copy().replace([np.inf, -np.inf], np.nan).dropna()
             if X.empty:
-                logger.warning(f"⚠️ No valid data after feature extraction for {protocol}")
                 return pd.DataFrame()
 
-            # --- Skalieren ---
-            X_scaled = scaler.transform(X)
+            # 3) Chunked scoring
+            CHUNK = int(getattr(self, "infer_chunk_rows", 25_000))
+            n = len(X)
+            s_if_all = np.empty(n, dtype=float)
+            s_svm_all = np.empty(n, dtype=float)
+            y_mask_all = np.zeros(n, dtype=bool)
 
-            # --- Scores (größer = anomaler) ---
-            try:
-                s_if = -iso_forest.score_samples(X_scaled)   # IF: kleiner = anomaler -> invertieren
-            except Exception:
-                s_if = -iso_forest.decision_function(X_scaled)
-            s_svm = -oc_svm.decision_function(X_scaled)      # OCSVM: <0 anomaler -> invertieren
+            for start in range(0, n, CHUNK):
+                stop = min(start + CHUNK, n)
+                Xs = scaler.transform(X.iloc[start:stop])
 
-            # --- Vorhersagen ---
-            iso_pred = iso_forest.predict(X_scaled)
-            svm_pred = oc_svm.predict(X_scaled)
-            combined = (iso_pred + svm_pred) / 2.0
-            anomaly_mask = (combined < 0)
+                # Scores (höher = anomaler)
+                s_if = -(iso.score_samples(Xs) if hasattr(iso, "score_samples") else iso.decision_function(Xs))
+                s_svm = -oc.decision_function(Xs)
 
-            # --- Ergebnisse zurück auf Original-DF mappen ---
-            # (nutzt Index-Ausrichtung durch X aus)
-            results_df = df.loc[X.index].copy()
-            results_df["anomaly_score_if"]  = pd.Series(s_if,  index=X.index)
-            results_df["anomaly_score_svm"] = pd.Series(s_svm, index=X.index)
-            results_df["is_anomaly"]        = pd.Series(anomaly_mask, index=X.index).astype(bool)
+                y_if  = iso.predict(Xs)
+                y_svm = oc.predict(Xs)
+                combined = (y_if + y_svm) / 2.0
+                y_mask = combined < 0
+
+                s_if_all[start:stop] = s_if
+                s_svm_all[start:stop] = s_svm
+                y_mask_all[start:stop] = y_mask
+
+            # 4) Ergebnisse zusammenbauen
+            results_df = df.copy()
+            results_df["anomaly_score_if"]  = s_if_all
+            results_df["anomaly_score_svm"] = s_svm_all
+            results_df["is_anomaly"]        = y_mask_all
             results_df["protocol"]          = protocol
-            results_df["detection_time"]    = datetime.now().isoformat()
+            results_df["detection_time"]    = utc_iso()
 
-            anomalies_df = results_df[results_df["is_anomaly"]]
+            anomalies_df = results_df[results_df["is_anomaly"] == True]
 
-            # --- Scores/Labels im Drift-Monitor loggen + evtl. Retrain triggern ---
-            if getattr(self, "drift", None) is not None:
+            # 5) Metrics / Drift
+            ts_series = df["ts"] if "ts" in df.columns else None
+            try:
+                self.drift.log_batch(protocol, s_if_all, s_svm_all, y_mask_all.astype(int), ts_series)
+            except Exception:
+                logger.exception("[DRIFT] log_batch failed")
+
+            # 6) evtl. Retrain
+            def _retrain_cb(days: int):
+                import subprocess, sys
+                cmd = [
+                    sys.executable,
+                    "integrated_ml_pipeline_in_memory.py",
+                    "--data-dir", str(getattr(self, "data_dir", "/usr/local/zeek/logs")),
+                    "--models-dir", str(self.models_dir),
+                    "--rules", str(getattr(self, "rules_path", "rules.yaml")),
+                    "--retrain-days", str(days),
+                ]
+                logger.warning(f"♻️ Drift trigger -> retrain last {days} days: {' '.join(cmd)}")
+                subprocess.run(cmd, check=False)
                 try:
-                    ts_series = df["ts"] if "ts" in df.columns else None
-                    self.drift.log_batch(protocol,
-                                         scores_if=s_if,
-                                         scores_svm=s_svm,
-                                         anomalies_mask=anomaly_mask.astype(bool).to_numpy(),
-                                         ts_series=ts_series)
-
-                    # Callback zum Retrain (Subprozess; blockiert nicht)
-                    def _retrain_cb(days: int):
-                        import subprocess, sys
-                        data_dir   = getattr(self, "data_dir", "/usr/local/zeek/logs")
-                        models_dir = str(getattr(self, "models_dir", "trained_models"))
-                        # versuche Rules-Pfad herzuleiten; sonst fallback "rules.yaml"
-                        rules_path = getattr(self, "rules_path", None)
-                        if rules_path is None and getattr(self, "rules_engine", None) is not None:
-                            rules_path = getattr(self.rules_engine, "rules_path", None)
-                        if rules_path is None:
-                            rules_path = "rules.yaml"
-
-                        cmd = [
-                            sys.executable, "integrated_ml_pipeline_in_memory.py",
-                            "--data-dir", str(data_dir),
-                            "--models-dir", models_dir,
-                            "--rules", str(rules_path),
-                            "--retrain-days", str(days),
-                        ]
-                        # unblocking start
-                        try:
-                            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            logger.info(f"♻️ Triggered background retrain for {protocol} (window {days}d).")
-                        except Exception:
-                            logger.exception("Failed to spawn retrain process")
-
-                    # Monitor prüft intern Cooldown & Heuristiken
-                    self.drift.maybe_trigger_retrain(protocol, _retrain_cb)
+                    self.load_models()
+                    logger.info("🔄 Models reloaded after retrain")
                 except Exception:
-                    logger.exception("[DRIFT] logging/trigger failed")
+                    logger.exception("Reload after retrain failed")
 
-            # --- Rückgabe ---
+            try:
+                self.drift.maybe_trigger_retrain(protocol, _retrain_cb)
+            except Exception:
+                logger.exception("[DRIFT] maybe_trigger_retrain failed")
+
+            # 7) Persist ML-Alerts (CSV + SQLite)
             if not anomalies_df.empty:
-                logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol}")
+                ts = utc_iso().replace(":", "").replace("-", "").replace("Z", "")
+                out_csv = self.out_dir / f"anomalies_{protocol}_{ts}.csv"
+                anomalies_df.to_csv(out_csv, index=False)
+
+                try:
+                    db = getattr(self.rules_engine, "db", None)
+                    if db is not None:
+                        cur = db.cursor()
+                        cur.execute("""
+                            CREATE TABLE IF NOT EXISTS alerts_ml(
+                              id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              ts TEXT, protocol TEXT,
+                              orig_h TEXT, resp_h TEXT, resp_p INTEGER,
+                              score_if REAL, score_svm REAL
+                            )
+                        """)
+                        get = lambda r, k: r.get(k) if k in anomalies_df.columns else None
+                        rows = []
+                        for _, r in anomalies_df.iterrows():
+                            ts_val = str(get(r, "ts") or utc_iso())
+                            orig_h = str(get(r, "id.orig_h") or get(r, "orig_h") or "")
+                            resp_h = str(get(r, "id.resp_h") or get(r, "resp_h") or "")
+                            resp_p = pd.to_numeric(get(r, "id.resp_p") or get(r, "resp_p"), errors="coerce")
+                            resp_p = int(resp_p) if pd.notna(resp_p) else -1
+                            score_if = float(get(r, "anomaly_score_if") or 0.0)
+                            score_svm = float(get(r, "anomaly_score_svm") or 0.0)
+                            rows.append((ts_val, protocol, orig_h, resp_h, resp_p, score_if, score_svm))
+                        if rows:
+                            cur.executemany(
+                                "INSERT INTO alerts_ml(ts, protocol, orig_h, resp_h, resp_p, score_if, score_svm) "
+                                "VALUES (?,?,?,?,?,?,?)", rows
+                            )
+                            db.commit()
+                except Exception:
+                    logger.exception("[SQL] writing alerts_ml failed")
+
+                logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol} -> {out_csv}")
                 return anomalies_df
-            else:
-                logger.info(f"✅ No anomalies detected in {protocol}")
-                return pd.DataFrame()
+
+            logger.info(f"✅ No anomalies detected in {protocol}")
+            return pd.DataFrame()
 
         except Exception as e:
             logger.error(f"❌ Error detecting anomalies for {protocol}: {e}")
             return pd.DataFrame()
+
+
 
     
     def process_log_file(self, log_file_path: Path):
@@ -1509,8 +1741,9 @@ class LiveAnomalyDetector:
         if not anomalies_df.empty:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             output_file = f"anomalies_{protocol}_{timestamp}.csv"
-            anomalies_df.to_csv(output_file, index=False)
-            logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol}, saved to: {output_file}")
+            out_path = Path(self.out_dir or ".") / f"anomalies_{protocol}_{timestamp}.csv"
+            anomalies_df.to_csv(out_path, index=False)
+            logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol}, saved to: {out_path}")
         else:
             logger.info(f"✅ No anomalies detected in {protocol} ({len(df)} new lines)")
     
@@ -1548,6 +1781,10 @@ class LiveAnomalyDetector:
             logger.info("⏹️ Monitoring stopped by user")
         except Exception as e:
             logger.error(f"❌ Error in monitoring: {e}")
+
+# --- Drift monitor -----------------------------------------------------------
+
+
 class LiveDriftMonitor:
     """
     Loggt (downsampled) Scores & Labels pro Protokoll; prüft Drift
@@ -1564,7 +1801,7 @@ class LiveDriftMonitor:
             k TEXT PRIMARY KEY, v REAL
         )""")
         self.db.commit()
-
+        self.max_rows_per_batch = int((params or {}).get("drift_max_rows_per_batch", 5000))
         p = params or {}
         r = p.get("retrain", {})
         # Default-Heuristiken
@@ -1579,8 +1816,6 @@ class LiveDriftMonitor:
         self.sample_per_batch = int(r.get("sample_per_batch", 1000))          # Downsample pro Batch
 
         self.batch_counter = 0
-        metrics_db = Path(self.out_dir or self.models_dir) / "metrics.sqlite"    
-        self.drift = LiveDriftMonitor(str(metrics_db), params=getattr(self.rules_engine, "params", {}))
 
     # Einfache 2-Sample-KS-Statistik (ohne SciPy)
     @staticmethod
@@ -1609,31 +1844,34 @@ class LiveDriftMonitor:
             sign *= -1.0
         p = max(0.0, min(1.0, 1.0 - 2.0*s))
         return d, p
-
-    def log_batch(self, protocol: str,
-                  scores_if: np.ndarray, scores_svm: np.ndarray,
-                  anomalies_mask: np.ndarray,
-                  ts_series: pd.Series | None = None):
-        """Downsample und schreiben."""
+    @staticmethod    
+    def utc_iso():
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    @staticmethod 
+    def utc_ts():
+        return datetime.now(timezone.utc).timestamp()
+        
+    def log_batch(self, protocol, scores_if, scores_svm, anomalies_mask, ts_series=None):
+        
+        now = utc_iso()
         n = len(scores_if)
-        if n == 0: return
-        idx = np.arange(n)
-        if n > self.sample_per_batch:
-            idx = np.random.choice(idx, size=self.sample_per_batch, replace=False)
-        ts_now = time.time()
-        if ts_series is not None:
-            try:
-                ts_vals = pd.to_numeric(ts_series, errors="coerce").fillna(ts_now).to_numpy()
-            except Exception:
-                ts_vals = np.full(idx.size, ts_now, float)
+        if n == 0:
+            return
+        # Downsample
+        if n > self.max_rows_per_batch:
+            idx = np.random.choice(n, size=self.max_rows_per_batch, replace=False)
         else:
-            ts_vals = np.full(idx.size, ts_now, float)
-        batch = [
-            (float(ts_vals[i]), protocol, float(scores_if[i]), float(scores_svm[i]),
-             int(1 if anomalies_mask[i] else 0))
-            for i in idx
-        ]
-        self.cur.executemany("INSERT INTO metrics(ts, protocol, score_if, score_svm, is_anom) VALUES (?,?,?,?,?)", batch)
+            idx = np.arange(n)
+
+        rows = [(now, protocol,
+                 float(scores_if[i]), float(scores_svm[i]), int(bool(anomalies_mask[i])))
+                for i in idx]
+
+        cur = self.db.cursor()
+        cur.executemany(
+            "INSERT INTO metrics(ts,protocol,score_if,score_svm,is_anomaly) VALUES (?,?,?,?,?)",
+            rows
+        )
         self.db.commit()
 
     def _get_control(self, key: str) -> float | None:
@@ -1699,37 +1937,91 @@ class LiveDriftMonitor:
                 # im Zweifel kein Crash im Livepfad
                 return False
         return False
+
+
 def main():
+    import argparse, os, sys
+    from pathlib import Path
+
     parser = argparse.ArgumentParser(description="Live Anomaly Detection System")
-    parser.add_argument("--current-dir", default="/home/ubuntu/NSA/current", 
-                       help="Directory to monitor for new log files")
-    parser.add_argument("--models-dir", default="trained_models", 
-                       help="Directory containing trained models")
-    parser.add_argument("--scan-interval", type=int, default=30, 
-                       help="Scan interval in seconds (default: 30)")
-    parser.add_argument("--single-scan", action="store_true", 
-                       help="Run single scan instead of continuous monitoring")
-    
+
+    # Wo Zeek-Logs liegen (für Live-Scan UND Retrain-Fallback)
+    parser.add_argument("--current-dir",
+                        default="/usr/local/zeek/logs/current",        # <— du startest aus standalone_training
+                        help="Base directory (will use <current-dir>/current for Zeek live logs)")
+
+    # Modelle + live_state.sqlite
+    parser.add_argument("--models-dir",
+                        default="trained_models",
+                        help="Directory containing trained models (and live_state.sqlite)")
+
+    # Rules-Datei
+    parser.add_argument("--rules",
+                        default="rules.yaml",
+                        help="Path to rules.yaml")
+
+    # expliziter Pfad zu live_state.sqlite (optional)
+    parser.add_argument("--state-db",
+                        default=None,
+                        help="Path to live_state.sqlite (default: <models-dir>/live_state.sqlite)")
+
+    # Wohin CSVs/metrics.sqlite geschrieben werden
+    parser.add_argument("--out-dir",
+                        default=None,  # default wird im Detector zu <current-dir>/detection_results
+                        help="Output directory for CSVs & metrics.sqlite (default: <current-dir>/detection_results)")
+
+    # Für Retrain-Callback (Rolling Window)
+    parser.add_argument("--data-dir",
+                        default="/usr/local/zeek/logs",
+                        help="Root of historical Zeek logs for retraining (rolling window)")
+
+    parser.add_argument("--scan-interval", type=int, default=30,
+                        help="Scan interval in seconds (default: 30)")
+    parser.add_argument("--single-scan", action="store_true",
+                        help="Run single scan instead of continuous monitoring")
+
     args = parser.parse_args()
-    
-    # Validate inputs
-    if not os.path.exists(args.current_dir):
-        logger.error(f"❌ Current directory does not exist: {args.current_dir}")
+
+    # Pfade auflösen
+    cur_dir    = Path(args.current_dir)
+    models_dir = Path(args.models_dir)
+    rules_path = Path(args.rules)
+    state_db   = Path(args.state_db) if args.state_db else (models_dir / "live_state.sqlite")
+    out_dir    = Path(args.out_dir) if args.out_dir else (cur_dir / "detection_results")
+
+    # Sanity checks
+    if not cur_dir.exists():
+        logger.error(f"❌ current-dir does not exist: {cur_dir}")
         sys.exit(1)
-    
-    if not os.path.exists(args.models_dir):
-        logger.error(f"❌ Models directory does not exist: {args.models_dir}")
+    if not models_dir.exists():
+        logger.error(f"❌ models-dir does not exist: {models_dir}")
         sys.exit(1)
-    
-    # Initialize detector
-    detector = LiveAnomalyDetector(args.current_dir, args.models_dir)
-    
+    if not rules_path.exists():
+        logger.error(f"❌ rules.yaml not found: {rules_path}")
+        sys.exit(1)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Detector bauen (nutzt intern out_dir für CSVs & metrics.sqlite)
+    detector = LiveAnomalyDetector(
+        current_dir=str(cur_dir),
+        models_dir=str(models_dir),
+        out_dir=str(out_dir),
+        rules_path=str(rules_path),
+        state_db_path=str(state_db),
+        data_dir=str(args.data_dir),
+    )
+
+    logger.info(f"🔧 models: {models_dir.resolve()}")
+    logger.info(f"📜 rules : {rules_path.resolve()}")
+    logger.info(f"🗃️ state : {state_db.resolve()}")
+    logger.info(f"📤 out   : {out_dir.resolve()}")
+    logger.info(f"🪵 data  : {Path(args.data_dir).resolve()}")
+
     if args.single_scan:
-        # Run single scan
         detector.scan_current_directory()
     else:
-        # Run continuous monitoring
         detector.run_continuous_monitoring(args.scan_interval)
 
-if __name__ == '__main__':
-    main() 
+
+if __name__ == "__main__":
+    main()
