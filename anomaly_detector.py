@@ -347,6 +347,50 @@ class AnomalyDetector:
             logger.error(f"❌ Error in continuous monitoring: {e}")
             self._save_file_positions()
     
+    def _save_anomaly_to_db(self, anomaly: Dict[str, Any]):
+        """Save a single anomaly to database"""
+        try:
+            timestamp = datetime.now()
+
+            # Extract IPs and ports from anomaly dict
+            fields = anomaly.get('fields', {})
+            source_ip = fields.get('id.orig_h') or anomaly.get('src_ip') or anomaly.get('source_ip')
+            dest_ip = fields.get('id.resp_h') or anomaly.get('dst_ip') or anomaly.get('dest_ip')
+            source_port = fields.get('id.orig_p') or anomaly.get('src_port') or anomaly.get('source_port')
+            dest_port = fields.get('id.resp_p') or anomaly.get('dst_port') or anomaly.get('dest_port')
+
+            # Convert ports to int
+            try:
+                source_port = int(source_port) if source_port else None
+            except (ValueError, TypeError):
+                source_port = None
+            try:
+                dest_port = int(dest_port) if dest_port else None
+            except (ValueError, TypeError):
+                dest_port = None
+
+            # Determine anomaly type
+            anomaly_type = anomaly.get('anomaly_type') or anomaly.get('detection_type', 'ml_detection')
+
+            # Insert to database
+            self.db.insert_anomaly(
+                timestamp=timestamp,
+                protocol=anomaly.get('protocol', 'unknown'),
+                detection_method=anomaly.get('detection_method', 'ml'),
+                severity=anomaly.get('severity', 'medium'),
+                source_ip=source_ip,
+                dest_ip=dest_ip,
+                source_port=source_port,
+                dest_port=dest_port,
+                anomaly_type=anomaly_type,
+                if_score=anomaly.get('if_score') or anomaly.get('score'),
+                slips_score=anomaly.get('slips_score'),
+                explanation=anomaly.get('explanation') or anomaly.get('reason'),
+                raw_log_data=anomaly
+            )
+        except Exception as e:
+            logger.error(f"❌ Failed to save anomaly to database: {e}")
+
     def detect_anomalies(self, data_paths: List[str]) -> Dict[str, Any]:
         """
         Detect anomalies in the given data paths
@@ -362,17 +406,33 @@ class AnomalyDetector:
             for data_path in data_paths:
                 if os.path.isdir(data_path):
                     # Process directory
-                    for protocol in self.isolation_forest_models.keys(): # Changed from self.models to self.isolation_forest_models
-                        protocol_files = [f for f in os.listdir(data_path) if f.endswith(f'{protocol}.log')]
+                    for protocol_full in self.isolation_forest_models.keys():
+                        # Match files for this specific protocol model
+                        # Files can be: protocol.log, protocol.log.gz, or protocol.XX_XX_XX-YY_YY_YY.log.gz
+                        protocol_files = []
+                        for f in os.listdir(data_path):
+                            # Match exact protocol with timestamp: conn.00_00_00-01_00_00.log.gz
+                            if f.startswith(protocol_full) and (f.endswith('.log') or f.endswith('.log.gz')):
+                                protocol_files.append(f)
+
                         if protocol_files:
-                            results['protocols_processed'].append(protocol)
+                            results['protocols_processed'].append(protocol_full)
+                            logger.info(f"📄 Processing {len(protocol_files)} files for {protocol_full}")
+
                             # Process each file
                             for file_name in protocol_files:
                                 file_path = os.path.join(data_path, file_name)
-                                file_results = self._process_single_file(file_path, protocol)
-                                results['anomalies'].extend(file_results.get('anomalies', []))
+                                file_results = self._process_single_file(file_path, protocol_full)
+
+                                # Save anomalies to database
+                                file_anomalies = file_results.get('anomalies', [])
+                                for anomaly in file_anomalies:
+                                    self._save_anomaly_to_db(anomaly)
+
+                                results['anomalies'].extend(file_anomalies)
                                 results['total_processed'] += file_results.get('total_processed', 0)
-            
+
+            logger.info(f"✅ Detection complete: {len(results['anomalies'])} anomalies found and saved to database")
             return results
         except Exception as e:
             logger.error(f"❌ Error in detect_anomalies: {e}")
@@ -431,28 +491,35 @@ class AnomalyDetector:
 
     def _process_single_file(self, file_path: str, protocol: str) -> Dict[str, Any]:
         """
-        Process a single file for anomaly detection
+        Process a single file for anomaly detection (handles .gz files)
         """
         try:
-            with open(file_path, 'r') as f:
-                lines = f.readlines()
-            
+            import gzip
+
+            # Check if file is gzipped
+            if file_path.endswith('.gz'):
+                with gzip.open(file_path, 'rt', encoding='utf-8', errors='ignore') as f:
+                    lines = f.readlines()
+            else:
+                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    lines = f.readlines()
+
             df = self._parse_lines_to_dataframe(lines, protocol)
             if df is None or df.empty:
                 return {'anomalies': [], 'total_processed': 0}
-            
+
             # Extract features
             X, feature_names = self._extract_features(df, protocol)
             if X is None:
                 return {'anomalies': [], 'total_processed': len(lines)}
-            
+
             # Apply ML detection
             anomalies = self._apply_ml_detection(protocol, X, df, [file_path])
-            
+
             # Apply rule-based detection
             rule_anomalies = self._apply_rule_based_detection(protocol, df, [file_path])
             anomalies.extend(rule_anomalies)
-            
+
             return {
                 'anomalies': anomalies,
                 'total_processed': len(lines)

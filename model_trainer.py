@@ -79,7 +79,7 @@ class ModelTrainer:
             'random_state': 42,
             'n_jobs': self.optimizer.max_cpu_cores  # Use optimized CPU cores
         }
-        
+
         # SLIPS One-Class SVM configuration (unsupervised)
         self.slips_config = {
             'kernel': 'rbf',      # Radial basis function kernel

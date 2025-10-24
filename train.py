@@ -333,33 +333,42 @@ def print_detection_summary(results: Dict[str, Any]):
     print("\n" + "="*80)
     print("🔍 DETECTION SUMMARY")
     print("="*80)
-    
+
+    # Handle case where summary might not exist
+    if 'summary' not in results:
+        print(f"📊 Detection completed")
+        if 'total_anomalies' in results:
+            print(f"   🚨 Total Anomalies Found: {results['total_anomalies']}")
+        if 'results_path' in results:
+            print(f"   💾 Results saved to: {results['results_path']}")
+        return
+
     summary = results['summary']
-    
+
     print(f"📊 Detection Statistics:")
-    print(f"   📁 Files Analyzed: {summary['total_files_analyzed']}")
-    print(f"   📄 Records Analyzed: {summary['total_records_analyzed']:,}")
-    print(f"   🚨 Anomalies Found: {summary['total_anomalies_found']:,}")
-    
-    if summary['total_records_analyzed'] > 0:
-        overall_rate = (summary['total_anomalies_found'] / summary['total_records_analyzed']) * 100
+    print(f"   📁 Files Analyzed: {summary.get('total_files_analyzed', 0)}")
+    print(f"   📄 Records Analyzed: {summary.get('total_records_analyzed', 0):,}")
+    print(f"   🚨 Anomalies Found: {summary.get('total_anomalies_found', 0):,}")
+
+    if summary.get('total_records_analyzed', 0) > 0:
+        overall_rate = (summary.get('total_anomalies_found', 0) / summary['total_records_analyzed']) * 100
         print(f"   📈 Overall Anomaly Rate: {overall_rate:.2f}%")
-    
+
     print(f"\n🚨 Severity Breakdown:")
-    print(f"   🔴 HIGH (>10%): {len(summary['high_severity_protocols'])} protocols")
-    print(f"   🟡 MEDIUM (5-10%): {len(summary['medium_severity_protocols'])} protocols")
-    print(f"   🟢 LOW (1-5%): {len(summary['low_severity_protocols'])} protocols")
-    
-    if summary['high_severity_protocols']:
+    print(f"   🔴 HIGH (>10%): {len(summary.get('high_severity_protocols', []))} protocols")
+    print(f"   🟡 MEDIUM (5-10%): {len(summary.get('medium_severity_protocols', []))} protocols")
+    print(f"   🟢 LOW (1-5%): {len(summary.get('low_severity_protocols', []))} protocols")
+
+    if summary.get('high_severity_protocols'):
         print(f"\n🔴 HIGH SEVERITY PROTOCOLS:")
         for protocol in summary['high_severity_protocols']:
-            count = summary['anomalies_by_protocol'][protocol]
+            count = summary.get('anomalies_by_protocol', {}).get(protocol, 0)
             print(f"   ⚠️  {protocol.upper()}: {count} anomalies")
-    
-    if summary['medium_severity_protocols']:
+
+    if summary.get('medium_severity_protocols'):
         print(f"\n🟡 MEDIUM SEVERITY PROTOCOLS:")
         for protocol in summary['medium_severity_protocols']:
-            count = summary['anomalies_by_protocol'][protocol]
+            count = summary.get('anomalies_by_protocol', {}).get(protocol, 0)
             print(f"   ⚠️  {protocol.upper()}: {count} anomalies")
 
 def print_live_detection_summary(results: Dict[str, Any]):
@@ -367,33 +376,42 @@ def print_live_detection_summary(results: Dict[str, Any]):
     print("\n" + "="*80)
     print("🔍 LIVE DETECTION SUMMARY (Current Folder)")
     print("="*80)
-    
+
+    # Handle case where summary might not exist
+    if 'summary' not in results:
+        print(f"📊 Live Detection completed")
+        if 'total_anomalies' in results:
+            print(f"   🚨 Total Anomalies Found: {results['total_anomalies']}")
+        if 'results_path' in results:
+            print(f"   💾 Results saved to: {results['results_path']}")
+        return
+
     summary = results['summary']
-    
+
     print(f"📊 Live Detection Statistics:")
-    print(f"   📁 Files Analyzed: {summary['total_files_analyzed']}")
-    print(f"   📄 Records Analyzed: {summary['total_records_analyzed']:,}")
-    print(f"   🚨 Anomalies Found: {summary['total_anomalies_found']:,}")
+    print(f"   📁 Files Analyzed: {summary.get('total_files_analyzed', 0)}")
+    print(f"   📄 Records Analyzed: {summary.get('total_records_analyzed', 0):,}")
+    print(f"   🚨 Anomalies Found: {summary.get('total_anomalies_found', 0):,}")
     
-    if summary['total_records_analyzed'] > 0:
-        overall_rate = (summary['total_anomalies_found'] / summary['total_records_analyzed']) * 100
+    if summary.get('total_records_analyzed', 0) > 0:
+        overall_rate = (summary.get('total_anomalies_found', 0) / summary['total_records_analyzed']) * 100
         print(f"   📈 Overall Anomaly Rate: {overall_rate:.2f}%")
-    
+
     print(f"\n🚨 Live Severity Breakdown:")
-    print(f"   🔴 HIGH (>10%): {len(summary['high_severity_protocols'])} protocols")
-    print(f"   🟡 MEDIUM (5-10%): {len(summary['medium_severity_protocols'])} protocols")
-    print(f"   🟢 LOW (1-5%): {len(summary['low_severity_protocols'])} protocols")
-    
-    if summary['high_severity_protocols']:
+    print(f"   🔴 HIGH (>10%): {len(summary.get('high_severity_protocols', []))} protocols")
+    print(f"   🟡 MEDIUM (5-10%): {len(summary.get('medium_severity_protocols', []))} protocols")
+    print(f"   🟢 LOW (1-5%): {len(summary.get('low_severity_protocols', []))} protocols")
+
+    if summary.get('high_severity_protocols'):
         print(f"\n🔴 HIGH SEVERITY PROTOCOLS (LIVE):")
         for protocol in summary['high_severity_protocols']:
-            count = summary['anomalies_by_protocol'][protocol]
+            count = summary.get('anomalies_by_protocol', {}).get(protocol, 0)
             print(f"   ⚠️  {protocol.upper()}: {count} anomalies")
-    
-    if summary['medium_severity_protocols']:
+
+    if summary.get('medium_severity_protocols'):
         print(f"\n🟡 MEDIUM SEVERITY PROTOCOLS (LIVE):")
         for protocol in summary['medium_severity_protocols']:
-            count = summary['anomalies_by_protocol'][protocol]
+            count = summary.get('anomalies_by_protocol', {}).get(protocol, 0)
             print(f"   ⚠️  {protocol.upper()}: {count} anomalies")
     
     print(f"\n📁 Live detection results saved with 'live_' prefix")
