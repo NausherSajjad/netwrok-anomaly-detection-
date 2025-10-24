@@ -22,7 +22,37 @@ lime==0.2.0.1
 # Utilities
 ############################################################
 multiprocessing-logging==0.3.4
+PyYAML==6.0.2    # 6.0.2 includes wheels for Python 3.13
 
-# GPU acceleration (optional)
-# cupy-cuda11x>=12.0.0  # Uncomment if you have NVIDIA GPU
-# cupy-cuda12x>=12.0.0  # Uncomment if you have NVIDIA GPU
+############################################################
+# Database (PostgreSQL)
+############################################################
+psycopg2-binary==2.9.10   # 2.9.10 adds official Python 3.13 wheels
+sqlalchemy==2.0.36         # last build with 3.13 wheel
+alembic==1.13.3
+asyncpg==0.30.0            # 0.30.0 supports 3.13
+
+############################################################
+# FastAPI Backend & API
+############################################################
+fastapi==0.115.4           # 3.13 compatible
+uvicorn[standard]==0.32.0  # 3.13 compatible
+pydantic==2.9.2            # newer wheel prebuilt for 3.13
+pydantic-settings==2.6.1   # aligned with pydantic 2.9.x
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+python-multipart==0.0.9    # includes py313 wheel
+python-dotenv==1.0.1
+
+############################################################
+# Authentication (SAML & OAuth)
+############################################################
+python3-saml==1.16.0
+authlib==1.3.2              # 3.13 compatible
+
+############################################################
+# Notifications (Syslog & Webhooks)
+############################################################
+requests==2.32.3
+aiohttp==3.10.8             # 3.13 compatible
+

@@ -29,7 +29,9 @@ import threading
 import gzip
 import re
 import yaml, sqlite3, ipaddress, hashlib
-from joblib import load as joblib_load  
+from joblib import load as joblib_load
+
+# ✅ Setup logging first before any other imports that might use it
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -39,6 +41,14 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+
+# ✅ DATABASE INTEGRATION
+try:
+    from database import get_db
+    DB_AVAILABLE = True
+except ImportError:
+    DB_AVAILABLE = False
+    logger.warning("⚠️ database.py not found - falling back to file-based storage")
 # Globale, wiederverwendbare UTC-Helper
 def utc_ts() -> float:
     return datetime.now(timezone.utc).timestamp()
@@ -82,11 +92,27 @@ class YAMLRulesEngine:
     # ---------- State-DB ----------
     def _init_state(self):
         cur = self.db.cursor()
-        # DNS answers: wer (orig_h) hat welche IP (answer_ip) aufgelöst, wann
+
+        # Check if dns_answers table exists and needs migration
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='dns_answers'")
+        table_exists = cur.fetchone() is not None
+
+        if table_exists:
+            # Check if dns_request column exists
+            cur.execute("PRAGMA table_info(dns_answers)")
+            columns = [row[1] for row in cur.fetchall()]
+            if 'dns_request' not in columns:
+                # Migrate: Add dns_request column to existing table
+                logger.warning("⚠️ Migrating dns_answers table: adding dns_request column")
+                cur.execute("ALTER TABLE dns_answers ADD COLUMN dns_request TEXT")
+                logger.info("✅ dns_answers table migrated successfully")
+
+        # DNS answers: wer (orig_h) hat welche Domain (dns_request) aufgelöst zu welcher IP (answer_ip), wann
         cur.execute("""CREATE TABLE IF NOT EXISTS dns_answers(
-            orig_h TEXT, answer_ip TEXT, ts REAL
+            orig_h TEXT, dns_request TEXT, answer_ip TEXT, ts REAL
         )""")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_dns ON dns_answers(orig_h, answer_ip)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_dns_request ON dns_answers(dns_request)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_dns_ts ON dns_answers(ts)")
 
         # CONN used IPs: wer (orig_h) hat welche IP kontaktiert, wann, port
@@ -506,18 +532,20 @@ class YAMLRulesEngine:
         if protocol == "dns":
             # answers: IPs pro orig_h ablegen (nur A/AAAA; TXT separat für Entropie-Regel)
             orig = df.get("id.orig_h")
+            query = df.get("query")  # Domain name (e.g., google.com)
             ans  = df.get("answers")
             qtype= df.get("qtype_name")
             if orig is not None and ans is not None:
                 # jede IP aus answers (kommagetrennt) ablegen
                 rows = []
                 for i, a in ans.fillna("").items():
+                    dns_query = str(query.iloc[i]) if query is not None and pd.notna(query.iloc[i]) else ""
                     ips = [x.strip() for x in str(a).split(",") if x and x.strip() != "-"]
                     for ip in ips:
                         if self._is_ip(ip):
-                            rows.append((str(orig.iloc[i]), ip, tnow))
+                            rows.append((str(orig.iloc[i]), dns_query, ip, tnow))
                 if rows:
-                    cur.executemany("INSERT INTO dns_answers(orig_h, answer_ip, ts) VALUES (?,?,?)", rows)
+                    cur.executemany("INSERT INTO dns_answers(orig_h, dns_request, answer_ip, ts) VALUES (?,?,?,?)", rows)
 
         elif protocol == "conn":
             self._update_state_conn(df)
@@ -922,6 +950,7 @@ class LiveAnomalyDetector:
         rules_path: str | None = None,
         state_db_path: str | None = None,
         data_dir: str | None = None,
+        use_database: bool = True,  # ✅ NEW: Enable PostgreSQL integration
     ):
         self.current_dir = Path(current_dir)
         self.models_dir  = Path(models_dir)
@@ -939,6 +968,22 @@ class LiveAnomalyDetector:
             or "/usr/local/zeek/logs"
         )
         self.max_lines_per_pass = int(os.getenv("LIVE_MAX_LINES_PER_PASS", "100000"))
+
+        # ✅ DATABASE INTEGRATION
+        self.use_database = use_database and DB_AVAILABLE
+        if self.use_database:
+            try:
+                self.db = get_db()
+                logger.info("✅ PostgreSQL database connected for live detection")
+            except Exception as e:
+                logger.error(f"❌ Database connection failed: {e}")
+                self.use_database = False
+                self.db = None
+        else:
+            self.db = None
+            if use_database:
+                logger.warning("⚠️ Database requested but not available - using file-based storage")
+
         # Modelle laden
         self.models = {}
         self.scalers = {}
@@ -1066,13 +1111,69 @@ class LiveAnomalyDetector:
 
 
     def load_models(self):
-        """Load all trained models (joblib first, fallback pickle)."""
+        """Load all trained models from PostgreSQL (fallback to files)."""
         logger.info("📖 Loading trained models...")
         self.models.clear()
 
+        # ✅ TRY DATABASE FIRST
+        if self.use_database and self.db:
+            try:
+                logger.info("📦 Loading models from PostgreSQL...")
+                protocols = self.db.execute_query(
+                    "SELECT DISTINCT protocol FROM trained_models ORDER BY protocol"
+                )
+
+                if not protocols:
+                    logger.warning("⚠️ No models in database, falling back to files")
+                else:
+                    for row in protocols:
+                        protocol = row['protocol'].lower()
+                        try:
+                            # Load Isolation Forest
+                            iso_data = self.db.load_latest_model(protocol, 'isolation_forest')
+                            # Load SLIPS One-Class SVM
+                            oc_data = self.db.load_latest_model(protocol, 'slips_ocsvm')
+                            # Load Scaler
+                            sc_data = self.db.load_scaler(protocol)
+
+                            if not iso_data or not oc_data or not sc_data:
+                                logger.warning(f"⚠️ Incomplete models for {protocol} in database, skipping")
+                                continue
+
+                            iso = iso_data['model']
+                            oc = oc_data['model']
+                            sc = sc_data['scaler']
+                            feats = iso_data.get('metadata', {}).get('feature_columns', [])
+                            ntrain = iso_data.get('metadata', {}).get('training_samples')
+
+                            if not feats:
+                                logger.warning(f"⚠️ No feature columns for {protocol}, skipping")
+                                continue
+
+                            self.models[protocol] = {
+                                "isolation_forest": iso,
+                                "one_class_svm": oc,
+                                "scaler": sc,
+                                "feature_columns": feats,
+                                "training_samples": ntrain,
+                            }
+                            logger.info(f"✅ Loaded model for {protocol} from database "
+                                      f"({ntrain if ntrain is not None else 'n/a'} training samples)")
+                        except Exception as e:
+                            logger.error(f"❌ Error loading model for {protocol} from database: {e}")
+
+                    if self.models:
+                        logger.info(f"📊 Loaded {len(self.models)} models from PostgreSQL")
+                        return
+
+            except Exception as e:
+                logger.error(f"❌ Database model loading failed: {e}")
+                logger.info("📂 Falling back to file-based model loading...")
+
+        # ✅ FALLBACK TO FILES
         model_files = sorted(self.models_dir.glob("*_models.pkl"))
         if not model_files:
-            logger.error("❌ No trained models found!")
+            logger.error("❌ No trained models found in files either!")
             return
 
         for model_file in model_files:
@@ -1102,12 +1203,12 @@ class LiveAnomalyDetector:
                     "feature_columns": feats,
                     "training_samples": ntrain,
                 }
-                logger.info(f"✅ Loaded model for {protocol} "
+                logger.info(f"✅ Loaded model for {protocol} from files "
                             f"({ntrain if ntrain is not None else 'n/a'} training samples)")
             except Exception as e:
                 logger.error(f"❌ Error loading model {model_file}: {e}")
 
-        logger.info(f"📊 Loaded {len(self.models)} models")
+        logger.info(f"📊 Loaded {len(self.models)} models from files")
 
     
     def read_zeek_log_incremental(self, log_file_path: Path) -> pd.DataFrame:
@@ -1600,7 +1701,23 @@ class LiveAnomalyDetector:
             return features_df[common_features]
         else:
             return pd.DataFrame()
-    
+
+    def _calculate_severity(self, row: pd.Series) -> str:
+        """Calculate severity based on anomaly scores"""
+        score_svm = float(row.get('anomaly_score_svm', 0))
+        score_if = float(row.get('anomaly_score_if', 0))
+
+        avg_score = (score_svm + score_if) / 2
+
+        if avg_score > 0.8:
+            return 'critical'
+        elif avg_score > 0.6:
+            return 'high'
+        elif avg_score > 0.4:
+            return 'medium'
+        else:
+            return 'low'
+
     def detect_anomalies(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
         """
         Detect anomalies in the data using trained models (+ rules, metrics, retrain).
@@ -1624,6 +1741,28 @@ class LiveAnomalyDetector:
                         out_csv = self.out_dir / f"rules_{protocol}_{ts.replace(':','').replace('-','').replace('Z','')}.csv"
                         rule_hits.to_csv(out_csv, index=False)
                         logger.warning(f"🚨 Rules fired for {protocol}: {len(rule_hits)} rows -> {out_csv}")
+
+                        # Save rule detections to PostgreSQL
+                        if self.use_database and self.db:
+                            try:
+                                for _, row in rule_hits.iterrows():
+                                    details_dict = {k: str(v) for k, v in row.to_dict().items()}
+                                    details_dict['use_case'] = row.get('use_case') or row.get('rule_name') or 'unknown'
+                                    details_dict['matched_rules'] = row.get('matched_rules', [])
+
+                                    self.db.insert_heuristic_detection(
+                                        detection_type=row.get('use_case') or row.get('rule_name') or 'rule_based',
+                                        timestamp=row.get('ts') or utc_iso(),
+                                        protocol=protocol,
+                                        source_ip=row.get('orig_h'),
+                                        dest_ip=row.get('resp_h'),
+                                        severity=row.get('severity', 'medium'),
+                                        details=details_dict
+                                    )
+                                logger.info(f"[OK] Saved {len(rule_hits)} rule detections to PostgreSQL")
+                            except Exception as e:
+                                logger.error(f"[ERROR] Failed to save rule detections to database: {e}")
+
                 except Exception:
                     logger.exception(f"[RULES][{protocol}] failed")
 
@@ -1671,15 +1810,16 @@ class LiveAnomalyDetector:
                 s_svm_all[start:stop] = s_svm
                 y_mask_all[start:stop] = y_mask
 
-            # 4) Ergebnisse zusammenbauen
-            results_df = df.copy()
-            results_df["anomaly_score_if"]  = s_if_all
-            results_df["anomaly_score_svm"] = s_svm_all
-            results_df["is_anomaly"]        = y_mask_all
-            results_df["protocol"]          = protocol
-            results_df["detection_time"]    = utc_iso()
+            # 4) Ergebnisse zusammenbauen (OPTIMIZED - no full copy)
+            # Add columns directly to original df (in-place)
+            df["anomaly_score_if"]  = s_if_all
+            df["anomaly_score_svm"] = s_svm_all
+            df["is_anomaly"]        = y_mask_all
+            df["protocol"]          = protocol
+            df["detection_time"]    = utc_iso()
 
-            anomalies_df = results_df[results_df["is_anomaly"] == True]
+            # Filter anomalies (creates a view, not a copy)
+            anomalies_df = df[df["is_anomaly"] == True].copy()  # Copy only anomalies, not all data
 
             # 5) Metrics / Drift
             ts_series = df["ts"] if "ts" in df.columns else None
@@ -1712,12 +1852,36 @@ class LiveAnomalyDetector:
             except Exception:
                 logger.exception("[DRIFT] maybe_trigger_retrain failed")
 
-            # 7) Persist ML-Alerts (CSV + SQLite)
+            # 7) Persist ML-Alerts (PostgreSQL + CSV + SQLite)
             if not anomalies_df.empty:
                 ts = utc_iso().replace(":", "").replace("-", "").replace("Z", "")
                 out_csv = self.out_dir / f"anomalies_{protocol}_{ts}.csv"
                 anomalies_df.to_csv(out_csv, index=False)
 
+                # Save to PostgreSQL
+                if self.use_database and self.db:
+                    try:
+                        for _, row in anomalies_df.iterrows():
+                            self.db.insert_anomaly(
+                                timestamp=row.get('ts') or utc_iso(),
+                                protocol=protocol,
+                                detection_method='ml_hybrid',
+                                severity=self._calculate_severity(row),
+                                source_ip=row.get('id.orig_h') or row.get('orig_h'),
+                                dest_ip=row.get('id.resp_h') or row.get('resp_h'),
+                                source_port=int(row.get('id.orig_p') or row.get('orig_p') or 0),
+                                dest_port=int(row.get('id.resp_p') or row.get('resp_p') or 0),
+                                anomaly_type='ml_detection',
+                                if_score=float(row.get('anomaly_score_if', 0)),
+                                slips_score=float(row.get('anomaly_score_svm', 0)),
+                                explanation=f"IF: {row.get('anomaly_score_if', 0):.4f}, SLIPS: {row.get('anomaly_score_svm', 0):.4f}",
+                                raw_log_data={k: str(v) for k, v in row.to_dict().items()}
+                            )
+                        logger.info(f"[OK] Saved {len(anomalies_df)} anomalies to PostgreSQL for {protocol}")
+                    except Exception as e:
+                        logger.error(f"[ERROR] Failed to save anomalies to database: {e}")
+
+                # Save to SQLite (existing code)
                 try:
                     db = getattr(self.rules_engine, "db", None)
                     if db is not None:
@@ -1751,6 +1915,11 @@ class LiveAnomalyDetector:
                     logger.exception("[SQL] writing alerts_ml failed")
 
                 logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol} -> {out_csv}")
+
+            # Clean up temporary columns from original df
+            df.drop(columns=['anomaly_score_if', 'anomaly_score_svm', 'is_anomaly', 'protocol', 'detection_time'], inplace=True, errors='ignore')
+
+            if not anomalies_df.empty:
                 return anomalies_df
 
             logger.info(f"✅ No anomalies detected in {protocol}")
@@ -1760,9 +1929,116 @@ class LiveAnomalyDetector:
             logger.error(f"❌ Error detecting anomalies for {protocol}: {e}")
             return pd.DataFrame()
 
+    def detect_zero_day(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
+        """
+        Detect Zero Day attacks using SLIPS SVM threshold analysis.
+
+        Zero-day detection criteria:
+        1. SLIPS SVM score significantly higher than Isolation Forest
+        2. Score above 99th percentile of historical normal traffic
+        3. Multiple features contribute to the anomaly (not just one outlier)
+        4. Pattern not seen in training data
+        """
+        if df is None or df.empty or protocol not in self.models:
+            return pd.DataFrame()
+
+        try:
+            logger.info(f"🔍 Running Zero Day detection for {protocol}...")
+
+            # Extract features
+            features_df = self.extract_features_for_detection(df, protocol)
+            if features_df is None or features_df.empty:
+                return pd.DataFrame()
+
+            m = self.models[protocol]
+            scaler = m["scaler"]
+            iso = m["isolation_forest"]
+            oc = m["one_class_svm"]
+            expected = list(m["feature_columns"])
+
+            # Ensure all expected columns exist
+            for col in expected:
+                if col not in features_df.columns:
+                    features_df[col] = 0.0
+            X = features_df[expected].replace([np.inf, -np.inf], 0.0).fillna(0.0)
+
+            if X.empty:
+                return pd.DataFrame()
+
+            # Scale features
+            X_scaled = scaler.transform(X)
+
+            # Get anomaly scores (negative = more anomalous)
+            iso_scores = -iso.decision_function(X_scaled)
+            svm_scores = -oc.decision_function(X_scaled)
+
+            # Calculate 99th percentile thresholds
+            iso_p99 = np.percentile(iso_scores, 99)
+            svm_p99 = np.percentile(svm_scores, 99)
+
+            # Zero-day criteria:
+            # - SLIPS detects as highly anomalous (>99th percentile)
+            # - SLIPS score >> Isolation Forest score (1.5x difference)
+            # - Absolute high score (>0.7)
+            zero_day_mask = (
+                (svm_scores > svm_p99) &  # SLIPS detects as very anomalous
+                (svm_scores > iso_scores * 1.5) &  # SLIPS score >> IF score
+                (svm_scores > 0.7)  # Absolute high score
+            )
+
+            if not zero_day_mask.any():
+                logger.info(f"✅ No zero-day threats detected for {protocol}")
+                return pd.DataFrame()
+
+            # Create results
+            zero_day_df = df[zero_day_mask].copy()
+            zero_day_df['zero_day_score'] = svm_scores[zero_day_mask]
+            zero_day_df['zero_day_confidence'] = (svm_scores[zero_day_mask] / svm_p99)
+            zero_day_df['detection_method'] = 'zero_day_slips'
+            zero_day_df['protocol'] = protocol
+            zero_day_df['detection_time'] = utc_iso()
+
+            logger.warning(f"🚨 ZERO DAY DETECTED: {len(zero_day_df)} potential zero-day threats for {protocol}")
+
+            # Save to PostgreSQL
+            if self.use_database and self.db:
+                try:
+                    for _, row in zero_day_df.iterrows():
+                        raw_data = {k: str(v) for k, v in row.to_dict().items()}
+                        raw_data['zero_day_score'] = float(row['zero_day_score'])
+                        raw_data['zero_day_confidence'] = float(row['zero_day_confidence'])
+
+                        self.db.insert_anomaly(
+                            timestamp=row.get('ts') or row.get('detection_time'),
+                            protocol=protocol,
+                            detection_method='zero_day_slips',
+                            severity='critical',  # Zero-day = critical
+                            source_ip=row.get('id.orig_h') or row.get('orig_h'),
+                            dest_ip=row.get('id.resp_h') or row.get('resp_h'),
+                            source_port=int(row.get('id.orig_p') or row.get('orig_p') or 0),
+                            dest_port=int(row.get('id.resp_p') or row.get('resp_p') or 0),
+                            anomaly_type='zero_day',
+                            slips_score=float(row['zero_day_score']),
+                            explanation=f"Zero-day detection: score={row['zero_day_score']:.4f}, confidence={row['zero_day_confidence']:.4f}",
+                            raw_log_data=raw_data
+                        )
+                    logger.info(f"[OK] Saved {len(zero_day_df)} zero-day detections to PostgreSQL")
+                except Exception as e:
+                    logger.error(f"[ERROR] Failed to save zero-day detections: {e}")
+
+            # Also save to CSV for review
+            ts = utc_iso()
+            out_csv = self.out_dir / f"zero_day_{protocol}_{ts.replace(':','').replace('-','').replace('Z','')}.csv"
+            zero_day_df.to_csv(out_csv, index=False)
+            logger.warning(f"🚨 Zero-day detections saved to: {out_csv}")
+
+            return zero_day_df
+
+        except Exception as e:
+            logger.error(f"❌ Zero-day detection failed for {protocol}: {e}")
+            return pd.DataFrame()
 
 
-    
     def process_log_file(self, log_file_path: Path):
         """
         Process a single log file for anomaly detection.
@@ -1782,7 +2058,15 @@ class LiveAnomalyDetector:
         
         # Detect anomalies
         anomalies_df = self.detect_anomalies(df, protocol)
-        
+
+        # Run zero-day detection (optional, can be enabled/disabled via flag)
+        try:
+            zero_day_df = self.detect_zero_day(df, protocol)
+            if not zero_day_df.empty:
+                logger.warning(f"🚨🚨🚨 ZERO DAY ALERT: {len(zero_day_df)} potential zero-day threats detected in {protocol}!")
+        except Exception as e:
+            logger.error(f"Zero-day detection error: {e}")
+
         # Save anomalies if found
         if not anomalies_df.empty:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

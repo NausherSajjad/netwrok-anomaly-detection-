@@ -48,10 +48,22 @@ class ZeekDataProcessor:
     """
     Processes Zeek log data efficiently using pandas-based approach
     Based on proven patterns from existing NSA training systems
+    Supports DUAL MODE: File-based OR Database-based processing
     """
-    
-    def __init__(self, chunk_size: int = 50000):  # Increased default chunk size for better performance
+
+    def __init__(self, chunk_size: int = 50000, use_database: bool = False):
         self.chunk_size = chunk_size
+        self.use_database = use_database
+
+        # Initialize database connection if using database mode
+        if self.use_database:
+            from database import get_db
+            self.db = get_db()
+            logger.info("✅ Database mode enabled - will read Zeek logs from PostgreSQL")
+        else:
+            self.db = None
+            logger.info("📂 File mode enabled - will read Zeek logs from disk")
+
         # Performance optimization: Use all available CPU cores
         self.n_jobs = min(mp.cpu_count(), 8)  # Limit to 8 cores max to prevent overloading
         logger.info(f"🚀 Initializing processor with {self.n_jobs} CPU cores and {self.chunk_size:,} chunk size")
@@ -284,6 +296,7 @@ class ZeekDataProcessor:
                     if line.startswith('#'):
                         continue
                     
+                    
                     line = line.strip()
                     if line:
                         parts = line.split('\t')
@@ -347,6 +360,225 @@ class ZeekDataProcessor:
             
         except Exception as e:
             logger.error(f"❌ Error reading {file_path}: {e}")
+            return []
+
+    def discover_zeek_files_from_database(self, protocol: str = None) -> Dict[str, List[str]]:
+        """
+        Discover Zeek log files from database
+        Returns protocol -> list of file IDs mapping
+        """
+        if not self.db:
+            logger.error("❌ Database not initialized. Use use_database=True in constructor.")
+            return {}
+
+        logger.info("🔍 Discovering Zeek log files from database...")
+
+        try:
+            # Query database for available logs
+            query = """
+                SELECT id, protocol, file_name, processing_status
+                FROM zeek_log_files
+                WHERE processing_status IN ('pending', 'processing')
+            """
+            params = []
+
+            if protocol:
+                query += " AND protocol = %s"
+                params.append(protocol)
+
+            query += " ORDER BY protocol, log_date"
+
+            results = self.db.execute_query(query, tuple(params) if params else None)
+
+            # Group by protocol
+            protocol_files = {}
+            for row in results:
+                proto = row['protocol']
+                file_id = str(row['id'])
+
+                if proto not in protocol_files:
+                    protocol_files[proto] = []
+                protocol_files[proto].append(file_id)
+
+            self.protocol_files = protocol_files
+            self.protocols = sorted(protocol_files.keys())
+
+            total_files = sum(len(files) for files in protocol_files.values())
+            logger.info(f"✅ Found {len(self.protocols)} protocols with {total_files} total files in database")
+            for proto, files in protocol_files.items():
+                logger.info(f"  📁 {proto}: {len(files)} files")
+
+            return protocol_files
+
+        except Exception as e:
+            logger.error(f"❌ Error discovering files from database: {e}")
+            return {}
+
+    def read_log_from_database_chunked(self, file_id: str) -> List[pd.DataFrame]:
+        """
+        Read Zeek log content from database and parse it into chunks
+        Handles both text and compressed binary content
+        """
+        if not self.db:
+            logger.error("❌ Database not initialized. Use use_database=True in constructor.")
+            return []
+
+        # Load config if not already loaded
+        config = getattr(self, 'config', None)
+        if config is None:
+            config_path = os.path.join(os.path.dirname(__file__), 'comprehensive_thresholds.json')
+            with open(config_path, 'r') as f:
+                config = json.load(f)
+            self.config = config
+
+        try:
+            # Get file content from database
+            query = """
+                SELECT id, file_name, protocol, file_content_text, file_content_binary,
+                       is_compressed, compression_type
+                FROM zeek_log_files
+                WHERE id = %s
+            """
+            results = self.db.execute_query(query, (file_id,))
+
+            if not results:
+                logger.error(f"❌ File ID {file_id} not found in database")
+                return []
+
+            row = results[0]
+            file_name = row['file_name']
+            is_compressed = row['is_compressed']
+
+            # Extract content
+            if is_compressed and row['file_content_binary']:
+                # Decompress binary content
+                content_bytes = bytes(row['file_content_binary'])
+                content_str = gzip.decompress(content_bytes).decode('utf-8', errors='ignore')
+                logger.info(f"  📦 Decompressed {file_name} from database")
+            elif row['file_content_text']:
+                # Use text content directly
+                content_str = row['file_content_text']
+                logger.info(f"  📄 Reading {file_name} from database")
+            else:
+                logger.error(f"❌ No content found for file ID {file_id}")
+                return []
+
+            # Parse content into chunks
+            chunks = self._parse_log_content_to_chunks(content_str, file_name, config)
+
+            # Update processing status
+            self.db.execute_query(
+                "UPDATE zeek_log_files SET processing_status = 'completed' WHERE id = %s",
+                (file_id,)
+            )
+
+            logger.info(f"  ✅ Processed {file_name}: {sum(len(chunk) for chunk in chunks):,} records in {len(chunks)} chunks")
+            return chunks
+
+        except Exception as e:
+            logger.error(f"❌ Error reading file from database: {e}")
+            # Mark as failed
+            try:
+                self.db.execute_query(
+                    "UPDATE zeek_log_files SET processing_status = 'failed' WHERE id = %s",
+                    (file_id,)
+                )
+            except:
+                pass
+            return []
+
+    def _parse_log_content_to_chunks(self, content: str, file_name: str, config: dict) -> List[pd.DataFrame]:
+        """
+        Parse Zeek log content string into DataFrame chunks
+        """
+        chunks = []
+        field_names = None
+        chunk_data = []
+        line_count = 0
+        data_line_number = 0
+        chunk_offset = 0
+
+        # Memory safety limits
+        memory_cfg = config.get('memory_safety', {})
+        max_chunks = memory_cfg.get('max_chunks_per_file', 100)
+        max_lines_per_chunk = min(self.chunk_size, memory_cfg.get('max_lines_per_chunk', 5000))
+        max_chunk_size_mb = memory_cfg.get('max_chunk_size_mb', 100)
+
+        try:
+            lines = content.split('\n')
+
+            for line in lines:
+                # Memory safety: check chunk limit
+                if len(chunks) >= max_chunks:
+                    logger.warning(f"  ⚠️ Reached max chunks limit ({max_chunks}) for {file_name}, stopping")
+                    break
+
+                if line.startswith('#fields'):
+                    # Parse field names
+                    field_names = line.strip().split('\t')[1:]
+                    continue
+                if line.startswith('#'):
+                    continue
+
+                line = line.strip()
+                if line:
+                    parts = line.split('\t')
+                    chunk_data.append(parts)
+                    line_count += 1
+                    data_line_number += 1
+
+                    # Process chunk when it reaches size limit
+                    if len(chunk_data) >= max_lines_per_chunk:
+                        if chunk_data:
+                            try:
+                                if field_names and len(field_names) == len(chunk_data[0]):
+                                    df = pd.DataFrame(chunk_data, columns=field_names)
+                                else:
+                                    df = pd.DataFrame(chunk_data)
+
+                                # Memory safety: check DataFrame size
+                                chunk_size_mb = df.memory_usage(deep=True).sum() / (1024 * 1024)
+                                if chunk_size_mb > max_chunk_size_mb:
+                                    logger.warning(f"  ⚠️ Large chunk detected ({chunk_size_mb:.1f}MB), skipping")
+                                    chunk_data = []
+                                    continue
+
+                                df.attrs['file_path'] = file_name
+                                df.attrs['chunk_offset'] = chunk_offset
+                                df.attrs['data_line_start'] = data_line_number - len(chunk_data)
+                                chunks.append(df)
+                                chunk_offset += 1
+                                chunk_data = []
+
+                            except Exception as e:
+                                logger.error(f"  ❌ Error processing chunk: {e}")
+                                chunk_data = []
+                                continue
+
+            # Process remaining data
+            if chunk_data and len(chunks) < max_chunks:
+                try:
+                    if field_names and len(field_names) == len(chunk_data[0]):
+                        df = pd.DataFrame(chunk_data, columns=field_names)
+                    else:
+                        df = pd.DataFrame(chunk_data)
+
+                    chunk_size_mb = df.memory_usage(deep=True).sum() / (1024 * 1024)
+                    if chunk_size_mb <= max_chunk_size_mb:
+                        df.attrs['file_path'] = file_name
+                        df.attrs['chunk_offset'] = chunk_offset
+                        df.attrs['data_line_start'] = data_line_number - len(chunk_data)
+                        chunks.append(df)
+                    else:
+                        logger.warning(f"  ⚠️ Final chunk too large ({chunk_size_mb:.1f}MB), skipping")
+
+                except Exception as e:
+                    logger.error(f"  ❌ Error processing final chunk: {e}")
+
+            return chunks
+
+        except Exception as e:
+            logger.error(f"❌ Error parsing log content: {e}")
             return []
 
     def _detect_ntlm_anomalies(self, df: pd.DataFrame, file_path: str, chunk_offset: int, data_line_start: int) -> list:
@@ -1755,17 +1987,19 @@ class ZeekDataProcessor:
             with open(config_path, 'r') as f:
                 config = json.load(f)
             self.config = config
-        
-        logger.info(f"🚀 Processing {protocol} protocol data using {self.n_jobs} cores...")
+
+        # Determine mode
+        mode_str = "database" if self.use_database else "file system"
+        logger.info(f"🚀 Processing {protocol} protocol data from {mode_str} using {self.n_jobs} cores...")
         # Log system resources before processing
         log_system_resources()
-        
+
         # Performance optimization: Increase limits for better throughput
         memory_cfg = config.get('memory_safety', {})
         max_total_samples = max_samples  # Use the full max_samples value without config limits
         max_feature_matrix_mb = memory_cfg.get('max_feature_matrix_mb', 2000)  # Increased from 1000MB to 2000MB
         max_samples_after_truncate = memory_cfg.get('max_samples_after_truncate', 100000)  # Increased from 25K to 100K
-        
+
         # Use parallel processing for multiple files
         if len(file_paths) > 1 and self.n_jobs > 1:
             return self._process_protocol_data_parallel(protocol, file_paths, max_samples, max_total_samples, max_feature_matrix_mb, max_samples_after_truncate)
@@ -1929,20 +2163,29 @@ class ZeekDataProcessor:
             logger.error(f"❌ Error combining features: {e}")
             return None, None, 0
 
-    def _process_file_streaming(self, file_path: str, protocol: str, samples_per_file: int, 
+    def _process_file_streaming(self, file_path: str, protocol: str, samples_per_file: int,
                                samples_processed: int, max_total_samples: int,
                                all_features: list, all_feature_names: list) -> int:
         """
         Process a single file in true streaming mode
         Each chunk is processed immediately and discarded from memory
+        Supports both file-based and database-based reading
         """
+        # If using database mode, file_path is actually a file ID
+        if self.use_database:
+            return self._process_file_from_database_streaming(
+                file_path, protocol, samples_per_file, samples_processed,
+                max_total_samples, all_features, all_feature_names
+            )
+
+        # Original file-based processing
         file_samples = 0
         field_names = None
         chunk_data = []
         line_count = 0
         data_line_number = 0
         chunk_offset = 0
-        
+
         # Performance optimization: Use larger chunks for better throughput
         memory_cfg = getattr(self, 'config', {}).get('memory_safety', {})
         max_lines_per_chunk = min(self.chunk_size, memory_cfg.get('max_lines_per_chunk', 20000))  # Increased from 5000
@@ -1995,6 +2238,53 @@ class ZeekDataProcessor:
         
         logger.info(f"    📄 {os.path.basename(file_path)}: {line_count:,} records processed")
         return file_samples
+
+    def _process_file_from_database_streaming(self, file_id: str, protocol: str, samples_per_file: int,
+                                              samples_processed: int, max_total_samples: int,
+                                              all_features: list, all_feature_names: list) -> int:
+        """
+        Process a single file from database in streaming mode
+        file_id is the database UUID for the log file
+        """
+        file_samples = 0
+
+        try:
+            # Read log chunks from database
+            chunks = self.read_log_from_database_chunked(file_id)
+
+            if not chunks:
+                logger.warning(f"    ⚠️ No data read from database for file ID {file_id}")
+                return 0
+
+            # Process each chunk
+            for chunk_offset, df in enumerate(chunks):
+                # Check sample limits
+                if samples_processed + file_samples >= max_total_samples:
+                    break
+
+                # Extract features from this chunk
+                chunk_features, chunk_feature_names = self.extract_protocol_features(
+                    df, protocol, df.attrs.get('file_path', f'db_file_{file_id}'),
+                    chunk_offset, df.attrs.get('data_line_start', 0)
+                )
+
+                if chunk_features is not None and len(chunk_features) > 0:
+                    # Update feature names if first chunk
+                    if not all_feature_names and chunk_feature_names:
+                        all_feature_names.extend(chunk_feature_names)
+
+                    # Add features
+                    all_features.append(chunk_features)
+                    file_samples += len(chunk_features)
+
+                    logger.debug(f"      Chunk {chunk_offset}: {len(chunk_features)} samples")
+
+            logger.info(f"    📦 Database file {file_id}: {file_samples:,} samples processed")
+            return file_samples
+
+        except Exception as e:
+            logger.error(f"    ❌ Error processing database file {file_id}: {e}")
+            return 0
 
     def _process_chunk_streaming(self, chunk_data: list, field_names: list, file_path: str, 
                                 chunk_offset: int, data_line_number: int, protocol: str,

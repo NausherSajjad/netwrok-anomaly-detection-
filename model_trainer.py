@@ -20,6 +20,7 @@ import joblib
 from tqdm import tqdm
 import pandas as pd
 from zeek_data_processor import ZeekDataProcessor
+from database import get_db
 
 # Performance optimization imports
 from performance_optimizer import get_optimizer, optimize_numpy_operations
@@ -37,26 +38,38 @@ class ModelTrainer:
     Handles mixed data types, memory management, and dual-model training
     """
     
-    def __init__(self, models_dir: str = "trained_models", 
+    def __init__(self, models_dir: str = "trained_models",
                  min_samples: int = 10, max_samples: int = 999999999,
                  anomaly_ratio: float = 0.0,  # Changed default to 0.0
                  max_slips_samples: int = 1000000,  # Limit for SLIPS training
                  max_cpu_cores: Optional[int] = None,
                  max_ram_percent: float = 0.9,
-                 enable_gpu: bool = False):
+                 enable_gpu: bool = False,
+                 use_database: bool = False):  # NEW: Support database mode
         self.models_dir = Path(models_dir)
         self.models_dir.mkdir(exist_ok=True)
         self.min_samples = min_samples
         self.max_samples = max_samples
         self.anomaly_ratio = anomaly_ratio
         self.max_slips_samples = max_slips_samples
-        
+        self.use_database = use_database  # NEW: Store database mode flag
+
         # Initialize performance optimizer
         self.optimizer = get_optimizer(max_cpu_cores, max_ram_percent, enable_gpu)
-        
-        # Initialize data processor with optimizer
-        self.processor = ZeekDataProcessor()
+
+        # Initialize database connection
+        self.db = get_db()
+        logger.info("✅ Database connection initialized for model training")
+
+        # Initialize data processor with optimizer and database mode
+        self.processor = ZeekDataProcessor(use_database=use_database)
         self.processor.optimizer = self.optimizer
+
+        # Log mode
+        if use_database:
+            logger.info("📦 ModelTrainer initialized in DATABASE mode - will read Zeek logs from PostgreSQL")
+        else:
+            logger.info("📂 ModelTrainer initialized in FILE mode - will read Zeek logs from disk")
         
         # Isolation Forest configuration (optimized for high-memory systems)
         self.iso_config = {
@@ -87,9 +100,17 @@ class ModelTrainer:
         
         # Optimize NumPy operations
         optimize_numpy_operations()
-        
-        # Discover available data
-        protocol_files = self.processor.discover_zeek_files(data_dirs)
+
+        # Discover available data (from database or files)
+        if self.use_database:
+            # Database mode: data_dirs can be None or a protocol filter
+            protocol_filter = data_dirs[0] if data_dirs and len(data_dirs) == 1 else None
+            protocol_files = self.processor.discover_zeek_files_from_database(protocol=protocol_filter)
+            logger.info(f"📦 Discovered files from database")
+        else:
+            # File mode: data_dirs are actual directories
+            protocol_files = self.processor.discover_zeek_files(data_dirs)
+            logger.info(f"📂 Discovered files from directories")
         
         if not protocol_files:
             logger.error("❌ No protocol files found!")
@@ -315,9 +336,9 @@ class ModelTrainer:
             else:
                 logger.info(f"  ✅ Dual models saved successfully for {protocol}")
                 logger.info(f"     📁 Models directory: {self.models_dir}/{protocol}")
-                for model_type, path in save_result.items():
-                    if model_type != 'error':
-                        logger.info(f"     📄 {model_type}: {Path(path).name}")
+                for model_type, model_id in save_result.items():
+                    if model_type != 'error' and model_id:
+                        logger.info(f"     📄 {model_type}: {model_id}")
             
             return {
                 'status': 'success',
@@ -639,35 +660,14 @@ class ModelTrainer:
                 'error': str(e)
             }
     
-    def _save_dual_model_artifacts(self, protocol: str, iso_model, slips_model, 
+    def _save_dual_model_artifacts(self, protocol: str, iso_model, slips_model,
                                  scaler: StandardScaler, feature_names: List[str],
                                  metrics: Dict[str, Any]) -> Dict[str, Any]:
-        """Save both models, scaler, and metadata"""
-        
-        # Create protocol directory
-        protocol_dir = self.models_dir / protocol
-        protocol_dir.mkdir(exist_ok=True)
-        
-        saved_files = {}
-        
+        """Save both models, scaler, and metadata to PostgreSQL database"""
+
+        saved_models = {}
+
         try:
-            # Save Isolation Forest model
-            if iso_model is not None:
-                iso_path = protocol_dir / 'isolation_forest.joblib'
-                joblib.dump(iso_model, iso_path)
-                saved_files['isolation_forest'] = str(iso_path)
-            
-            # Save SLIPS One-Class SVM model
-            if slips_model is not None:
-                slips_path = protocol_dir / 'slips_ocsvm.joblib'
-                joblib.dump(slips_model, slips_path)
-                saved_files['slips_ocsvm'] = str(slips_path)
-            
-            # Save scaler
-            scaler_path = protocol_dir / 'scaler.joblib'
-            joblib.dump(scaler, scaler_path)
-            saved_files['scaler'] = str(scaler_path)
-            
             # Create comprehensive metadata
             metadata = {
                 'protocol': protocol,
@@ -677,32 +677,70 @@ class ModelTrainer:
                 'isolation_forest_config': self.iso_config,
                 'slips_ocsvm_config': self.slips_config,
                 'metrics': metrics,
-                'files': {
-                    'isolation_forest': 'isolation_forest.joblib',
-                    'slips_ocsvm': 'slips_ocsvm.joblib',
-                    'scaler': 'scaler.joblib',
-                    'metadata': 'metadata.json'
-                },
                 'version': '2.1',
                 'dual_model': True,
                 'train_test_split': '80/20',
                 'anomaly_generation': {
-                    'enabled': False, # No longer generating synthetic anomalies
+                    'enabled': False,
                     'ratio': self.anomaly_ratio,
                     'method': 'none'
                 }
             }
-            
-            # Save metadata
-            metadata_path = protocol_dir / 'metadata.json'
-            with open(metadata_path, 'w') as f:
-                json.dump(metadata, f, indent=2)
-            saved_files['metadata'] = str(metadata_path)
-            
-            return saved_files
-            
+
+            # Save Isolation Forest model to database
+            if iso_model is not None:
+                iso_id = self.db.save_model(
+                    protocol=protocol,
+                    model_type='isolation_forest',
+                    model_object=iso_model,
+                    metadata={**metadata, 'model_specific': 'isolation_forest'},
+                    version=1
+                )
+                saved_models['isolation_forest'] = iso_id
+                logger.info(f"✅ Saved Isolation Forest for {protocol} to database")
+
+            # Save SLIPS One-Class SVM model to database
+            if slips_model is not None:
+                slips_id = self.db.save_model(
+                    protocol=protocol,
+                    model_type='slips_ocsvm',
+                    model_object=slips_model,
+                    metadata={**metadata, 'model_specific': 'slips_ocsvm'},
+                    version=1
+                )
+                saved_models['slips_ocsvm'] = slips_id
+                logger.info(f"✅ Saved SLIPS SVM for {protocol} to database")
+
+            # Save scaler to database
+            scaler_id = self.db.save_scaler(
+                protocol=protocol,
+                scaler_object=scaler,
+                version=1
+            )
+            saved_models['scaler'] = scaler_id
+            logger.info(f"✅ Saved scaler for {protocol} to database")
+
+            # Log training completion
+            self.db.log_training_session(
+                protocol=protocol,
+                status='completed',
+                samples_count=metrics.get('sample_count', 0),
+                training_duration=metrics.get('training_duration_seconds', 0),
+                model_version=1
+            )
+
+            return saved_models
+
         except Exception as e:
-            logger.error(f"Error saving models for {protocol}: {e}")
+            logger.error(f"❌ Error saving models for {protocol} to database: {e}")
+            # Log failed training
+            self.db.log_training_session(
+                protocol=protocol,
+                status='failed',
+                samples_count=0,
+                training_duration=0,
+                error_message=str(e)
+            )
             return {'error': str(e)}
     
     def _save_training_results(self, results: Dict[str, Any]):

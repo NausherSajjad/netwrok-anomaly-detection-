@@ -22,6 +22,7 @@ import ipaddress
 from urllib.parse import urlparse
 import re
 import fnmatch
+from database import get_db
 
 # Configure logging
 logging.basicConfig(
@@ -36,29 +37,33 @@ class AnomalyDetector:
     and advanced false positive reduction
     """
     
-    def __init__(self, models_dir: str = "trained_models", 
-                 results_dir: str = "detection_results", 
+    def __init__(self, models_dir: str = "trained_models",
+                 results_dir: str = "detection_results",
                  config_path: str = "comprehensive_thresholds.json"):
         self.models_dir = Path(models_dir)
         self.results_dir = Path(results_dir)
         self.results_dir.mkdir(exist_ok=True)
         self.live_log_path = self.results_dir / 'live_anomalies.log'
         self._live_log_lock = threading.Lock()
-        
+
+        # Initialize database connection
+        self.db = get_db()
+        logger.info("✅ Database connection initialized for anomaly detection")
+
         # Model storage
         self.isolation_forest_models = {}
         self.slips_ocsvm_models = {}
         self.scalers = {}
         self.metadata = {}
-        
-        # Load trained models
+
+        # Load trained models from database
         self._load_trained_models()
-        
-        # Load configuration
-        self.config = self._load_config(config_path)
-        self.thresholds = self.config['detection_thresholds']
-        self.ml_thresholds = self.config['ml_thresholds']
-        self.interpretation_guidelines = self.config['interpretation_guidelines']
+
+        # Load configuration from database
+        self.config = self._load_config_from_db()
+        self.thresholds = self.config.get('detection_thresholds', {})
+        self.ml_thresholds = self.config.get('ml_thresholds', {})
+        self.interpretation_guidelines = self.config.get('interpretation_guidelines', {})
         
         # False positive reduction configuration
         self.fp_config = self.config.get('false_positive_reduction', {})
@@ -86,23 +91,54 @@ class AnomalyDetector:
         }
         
     def _load_file_positions(self):
-        """Load saved file positions from disk"""
+        """Load saved file positions from database"""
         try:
-            if self.position_file.exists():
-                with open(self.position_file, 'r') as f:
-                    self.file_positions = json.load(f)
-                logger.info(f"📂 Loaded {len(self.file_positions)} file positions")
+            query = "SELECT file_path, last_position FROM file_positions"
+            results = self.db.execute_query(query)
+
+            if results:
+                self.file_positions = {r['file_path']: r['last_position'] for r in results}
+                logger.info(f"📂 Loaded {len(self.file_positions)} file positions from database")
+            else:
+                self.file_positions = {}
+                logger.info("📂 No existing file positions found in database")
+
         except Exception as e:
-            logger.warning(f"⚠️ Could not load file positions: {e}")
+            logger.warning(f"⚠️ Could not load file positions from database: {e}")
             self.file_positions = {}
-    
+            # Fallback: Try loading from JSON file if database fails
+            try:
+                if self.position_file.exists():
+                    with open(self.position_file, 'r') as f:
+                        self.file_positions = json.load(f)
+                    logger.info(f"📂 Loaded {len(self.file_positions)} file positions from fallback file")
+            except:
+                pass
+
     def _save_file_positions(self):
-        """Save current file positions to disk"""
+        """Save current file positions to database"""
         try:
-            with open(self.position_file, 'w') as f:
-                json.dump(self.file_positions, f, indent=2)
+            for file_path, position in self.file_positions.items():
+                query = """
+                    INSERT INTO file_positions (file_path, last_position, updated_at)
+                    VALUES (%s, %s, CURRENT_TIMESTAMP)
+                    ON CONFLICT (file_path) DO UPDATE
+                    SET last_position = EXCLUDED.last_position,
+                        updated_at = CURRENT_TIMESTAMP
+                """
+                self.db.execute_query(query, (file_path, position), fetch_all=False)
+
+            logger.debug(f"💾 Saved {len(self.file_positions)} file positions to database")
+
         except Exception as e:
-            logger.error(f"❌ Could not save file positions: {e}")
+            logger.error(f"❌ Could not save file positions to database: {e}")
+            # Fallback: Save to JSON file
+            try:
+                with open(self.position_file, 'w') as f:
+                    json.dump(self.file_positions, f, indent=2)
+                logger.warning("⚠️  File positions saved to fallback file")
+            except:
+                pass
     
     def _load_config(self, config_path: str) -> dict:
         """Load configuration from file"""
@@ -182,51 +218,90 @@ class AnomalyDetector:
         }
 
     def _load_trained_models(self):
-        """Load all trained models and scalers"""
-        logger.info("🔧 Loading trained models...")
-        
-        if not self.models_dir.exists():
-            logger.error(f"❌ Models directory not found: {self.models_dir}")
-            return
-        
-        loaded_count = 0
-        
-        for protocol_dir in self.models_dir.iterdir():
-            if protocol_dir.is_dir():
-                protocol = protocol_dir.name
-                
-                iso_file = protocol_dir / 'isolation_forest.joblib'
-                slips_file = protocol_dir / 'slips_ocsvm.joblib'
-                scaler_file = protocol_dir / 'scaler.joblib'
-                metadata_file = protocol_dir / 'metadata.json'
-                
+        """Load all trained models and scalers from PostgreSQL database"""
+        logger.info("🔧 Loading trained models from database...")
+
+        try:
+            # Get list of all active models from database
+            active_models = self.db.get_active_models()
+
+            if not active_models:
+                logger.warning("⚠️  No trained models found in database")
+                return
+
+            protocols_loaded = set()
+
+            for model_record in active_models:
+                protocol = model_record['protocol']
+                model_type = model_record['model_type']
+
                 try:
-                    models_loaded = []
-                    
-                    if iso_file.exists():
-                        self.isolation_forest_models[protocol] = joblib.load(iso_file)
-                        models_loaded.append("IsolationForest")
-                    
-                    if slips_file.exists():
-                        self.slips_ocsvm_models[protocol] = joblib.load(slips_file)
-                        models_loaded.append("SLIPS-SGD")
-                    
-                    if scaler_file.exists():
-                        self.scalers[protocol] = joblib.load(scaler_file)
-                    
-                    if metadata_file.exists():
-                        with open(metadata_file, 'r') as f:
-                            self.metadata[protocol] = json.load(f)
-                    
-                    if models_loaded:
-                        loaded_count += 1
-                        models_str = " + ".join(models_loaded)
-                        logger.info(f"  ✅ Loaded {protocol}: {models_str}")
-                    
+                    # Load model from database
+                    model, metadata = self.db.load_model(protocol, model_type)
+
+                    if model is not None:
+                        if model_type == 'isolation_forest':
+                            self.isolation_forest_models[protocol] = model
+                        elif model_type == 'slips_ocsvm':
+                            self.slips_ocsvm_models[protocol] = model
+
+                        # Store metadata
+                        if protocol not in self.metadata:
+                            self.metadata[protocol] = metadata
+
+                        protocols_loaded.add(protocol)
+
                 except Exception as e:
-                    logger.error(f"  ❌ Error loading {protocol}: {e}")
-        
-        logger.info(f"📊 Successfully loaded {loaded_count} protocol models")
+                    logger.error(f"  ❌ Error loading {model_type} for {protocol}: {e}")
+
+            # Load scalers for each protocol
+            for protocol in protocols_loaded:
+                try:
+                    scaler = self.db.load_scaler(protocol)
+                    if scaler is not None:
+                        self.scalers[protocol] = scaler
+                except Exception as e:
+                    logger.warning(f"  ⚠️  No scaler found for {protocol}: {e}")
+
+            logger.info(f"📊 Successfully loaded models for {len(protocols_loaded)} protocols from database")
+
+            # Log details
+            for protocol in sorted(protocols_loaded):
+                models = []
+                if protocol in self.isolation_forest_models:
+                    models.append("IsolationForest")
+                if protocol in self.slips_ocsvm_models:
+                    models.append("SLIPS-SVM")
+                logger.info(f"  ✅ {protocol}: {' + '.join(models)}")
+
+        except Exception as e:
+            logger.error(f"❌ Error loading models from database: {e}")
+
+    def _load_config_from_db(self) -> dict:
+        """Load configuration from PostgreSQL database"""
+        try:
+            # Load all configurations from database
+            all_configs = self.db.load_all_configs()
+
+            if not all_configs:
+                logger.warning("⚠️  No configurations found in database, using defaults")
+                return self._get_default_config()
+
+            # Merge all threshold configurations
+            merged_config = {}
+
+            for config_key, config_value in all_configs.items():
+                if config_key.startswith('thresholds_'):
+                    # Remove 'thresholds_' prefix
+                    key = config_key.replace('thresholds_', '')
+                    merged_config[key] = config_value
+
+            logger.info(f"✅ Loaded {len(merged_config)} configuration sections from database")
+            return merged_config
+
+        except Exception as e:
+            logger.error(f"❌ Error loading config from database: {e}")
+            return self._get_default_config()
     
     def start_continuous_monitoring(self, current_folder: str, check_interval: int = 30):
         """
@@ -1328,48 +1403,91 @@ class AnomalyDetector:
         return entropy
     
     def _save_detailed_anomalies(self, protocol: str, anomalies: List[Dict], file_paths: List[str]):
-        """Save detailed anomalies to file"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"detailed_live_anomalies_{protocol}_{timestamp}.json"
-        filepath = self.results_dir / filename
-        
+        """Save detailed anomalies to database (primary) and file (backup)"""
+        timestamp_now = datetime.now()
+
+        # Primary: Save to database
         try:
+            for anomaly in anomalies:
+                # Prepare details with matched_rules inside
+                details_dict = dict(anomaly)
+                details_dict['matched_rules'] = anomaly.get('reasons', [])
+
+                self.db.insert_heuristic_detection(
+                    detection_type=anomaly.get('detection_method', 'unknown'),
+                    timestamp=timestamp_now,
+                    source_ip=anomaly.get('fields', {}).get('id.orig_h'),
+                    dest_ip=anomaly.get('fields', {}).get('id.resp_h'),
+                    protocol=protocol,
+                    severity=anomaly.get('severity', 'medium'),
+                    details=details_dict  # Full anomaly details with matched_rules in JSONB
+                )
+            logger.info(f"✅ Saved {len(anomalies)} detailed anomalies to database")
+        except Exception as e:
+            logger.error(f"❌ Error saving detailed anomalies to database: {e}")
+
+        # Backup: Save to file for debugging
+        try:
+            timestamp_str = timestamp_now.strftime("%Y%m%d_%H%M%S")
+            filename = f"detailed_live_anomalies_{protocol}_{timestamp_str}.json"
+            filepath = self.results_dir / filename
+
             with open(filepath, 'w') as f:
                 json.dump({
                     'protocol': protocol,
-                    'timestamp': timestamp,
+                    'timestamp': timestamp_str,
                     'files_processed': file_paths,
                     'total_anomalies': len(anomalies),
                     'anomalies': anomalies
                 }, f, indent=2, default=str)
-            
-            logger.info(f"💾 Detailed anomalies saved to: {filepath}")
-            
+
+            logger.debug(f"💾 Backup saved to: {filepath}")
+
         except Exception as e:
-            logger.error(f"❌ Error saving detailed anomalies: {e}")
+            logger.warning(f"⚠️  Could not save backup file: {e}")
     
     def _write_to_live_log(self, anomalies: List[Dict]):
-        """Write anomalies to live log with rotation"""
+        """Write anomalies to PostgreSQL database"""
+        try:
+            timestamp = datetime.now()
+
+            for anomaly in anomalies:
+                # Insert anomaly into database
+                self.db.insert_anomaly(
+                    timestamp=timestamp,
+                    protocol=anomaly.get('protocol', 'unknown'),
+                    detection_method=anomaly.get('detection_method', 'ml'),
+                    severity=anomaly.get('severity', 'medium'),
+                    source_ip=anomaly.get('src_ip'),
+                    dest_ip=anomaly.get('dst_ip'),
+                    source_port=anomaly.get('src_port'),
+                    dest_port=anomaly.get('dst_port'),
+                    anomaly_type=anomaly.get('anomaly_type', 'unknown'),
+                    if_score=anomaly.get('if_score'),
+                    slips_score=anomaly.get('slips_score'),
+                    explanation=anomaly.get('explanation'),
+                    raw_log_data=anomaly  # Store full anomaly as JSONB
+                )
+
+            logger.info(f"✅ Saved {len(anomalies)} anomalies to database")
+
+        except Exception as e:
+            logger.error(f"❌ Error saving anomalies to database: {e}")
+            # Fallback to file logging if database fails
+            self._write_to_live_log_file_fallback(anomalies)
+
+    def _write_to_live_log_file_fallback(self, anomalies: List[Dict]):
+        """Fallback: Write to file if database fails"""
         try:
             with self._live_log_lock:
-                # Check if rotation is needed
-                if self.live_log_path.exists():
-                    current_size_mb = self.live_log_path.stat().st_size / (1024 * 1024)
-                    if current_size_mb > self.max_log_size_mb:
-                        self._rotate_live_log()
-                
-                # Write new anomalies
                 timestamp = datetime.now().isoformat()
                 with open(self.live_log_path, 'a', encoding='utf-8') as f:
                     for anomaly in anomalies:
-                        log_entry = {
-                            'timestamp': timestamp,
-                            'anomaly': anomaly
-                        }
+                        log_entry = {'timestamp': timestamp, 'anomaly': anomaly}
                         f.write(json.dumps(log_entry) + '\n')
-                        
+                logger.warning("⚠️  Anomalies saved to file (database unavailable)")
         except Exception as e:
-            logger.error(f"❌ Error writing to live log: {e}")
+            logger.error(f"❌ Fallback file logging failed: {e}")
     
     def _rotate_live_log(self):
         """Rotate the live anomalies log file"""

@@ -1,6 +1,14 @@
+# Client’s original entries
 .venv/
 venv/
 lean_training_data/
 detection_results/
 logs/
 trained_models/
+.env
+.vscode/
+__pycache__/
+*.pyc
+zeek_logs/
+*.log
+

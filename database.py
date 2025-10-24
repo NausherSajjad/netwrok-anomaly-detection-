@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""
+PostgreSQL Database Module for NDR System
+Provides centralized database access for all components
+"""
+
+import os
+import json
+import logging
+import pickle
+from datetime import datetime
+from typing import Dict, List, Any, Optional, Tuple
+import psycopg2
+from psycopg2.extras import RealDictCursor, Json
+from psycopg2.pool import SimpleConnectionPool
+from contextlib import contextmanager
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+class Database:
+    """
+    Central database module for PostgreSQL integration.
+    Handles all database operations for configs, rules, models, and detections.
+    """
+
+    def __init__(self):
+        """Initialize database connection pool"""
+        self.pool = None
+        self._initialize_connection_pool()
+
+    def _initialize_connection_pool(self):
+        """Create connection pool from environment variables"""
+        try:
+            # Load from .env file
+            from dotenv import load_dotenv
+            load_dotenv()
+
+            # Get database configuration
+            db_config = {
+                'host': os.getenv('DB_HOST', 'localhost'),
+                'port': int(os.getenv('DB_PORT', 5432)),
+                'database': os.getenv('DB_NAME', 'ndr_db'),
+                'user': os.getenv('DB_USER', 'ndr_admin'),
+                'password': os.getenv('DB_PASSWORD', ''),
+            }
+
+            min_conn = int(os.getenv('DB_MIN_CONNECTIONS', 2))
+            max_conn = int(os.getenv('DB_MAX_CONNECTIONS', 10))
+
+            # Create connection pool
+            self.pool = SimpleConnectionPool(
+                minconn=min_conn,
+                maxconn=max_conn,
+                **db_config
+            )
+
+            logger.info(f"✅ Database connection pool initialized ({min_conn}-{max_conn} connections)")
+
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize database pool: {e}")
+            raise
+
+    @contextmanager
+    def get_connection(self):
+        """Get a connection from the pool"""
+        conn = None
+        try:
+            conn = self.pool.getconn()
+            yield conn
+        finally:
+            if conn:
+                self.pool.putconn(conn)
+
+    def test_connection(self) -> bool:
+        """Test database connection"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    return True
+        except Exception as e:
+            logger.error(f"❌ Connection test failed: {e}")
+            return False
+
+    def execute_query(self, query: str, params: tuple = None, fetch_one: bool = False, fetch_all: bool = True):
+        """Execute a query and return results"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    cur.execute(query, params)
+
+                    # Handle SELECT queries
+                    if query.strip().upper().startswith('SELECT'):
+                        if fetch_one:
+                            result = cur.fetchone()
+                            return dict(result) if result else None
+                        elif fetch_all:
+                            return [dict(row) for row in cur.fetchall()]
+                    else:
+                        # Commit for INSERT/UPDATE/DELETE
+                        conn.commit()
+                        return None
+
+        except Exception as e:
+            logger.error(f"❌ Query execution failed: {e}")
+            logger.error(f"   Query: {query}")
+            return None
+
+    # =========================================================================
+    # CONFIGURATION MANAGEMENT
+    # =========================================================================
+
+    def save_config(self, config_key: str, config_value: Any, config_type: str = 'general',
+                   description: str = '', updated_by: str = None):
+        """Save configuration to database"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO configurations (config_key, config_value, config_type, description, updated_by)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (config_key)
+                        DO UPDATE SET
+                            config_value = EXCLUDED.config_value,
+                            config_type = EXCLUDED.config_type,
+                            description = EXCLUDED.description,
+                            updated_by = EXCLUDED.updated_by,
+                            updated_at = CURRENT_TIMESTAMP
+                    """, (config_key, Json(config_value), config_type, description, updated_by))
+                    conn.commit()
+                    logger.info(f"✅ Saved config: {config_key}")
+                    return True
+        except Exception as e:
+            logger.error(f"❌ Failed to save config {config_key}: {e}")
+            return False
+
+    def load_config(self, config_key: str) -> Optional[Any]:
+        """Load configuration from database"""
+        try:
+            result = self.execute_query("""
+                SELECT config_value FROM configurations
+                WHERE config_key = %s
+            """, (config_key,), fetch_one=True)
+
+            return result['config_value'] if result else None
+        except Exception as e:
+            logger.error(f"❌ Failed to load config {config_key}: {e}")
+            return None
+
+    def load_all_configs(self) -> Dict[str, Any]:
+        """Load all configurations from database"""
+        try:
+            results = self.execute_query("""
+                SELECT config_key, config_value FROM configurations
+            """, fetch_all=True)
+
+            if results:
+                return {row['config_key']: row['config_value'] for row in results}
+            return {}
+        except Exception as e:
+            logger.error(f"❌ Failed to load all configs: {e}")
+            return {}
+
+    # =========================================================================
+    # MODEL MANAGEMENT
+    # =========================================================================
+
+    def save_model(self, protocol: str, model_type: str, model_object: Any,
+                  metadata: Dict = None, version: int = 1, training_samples: int = None,
+                  test_samples: int = None, features_count: int = None, feature_names: List = None,
+                  contamination: float = None, anomaly_rate: float = None,
+                  score_mean: float = None, score_std: float = None,
+                  score_min: float = None, score_max: float = None,
+                  score_percentiles: Dict = None) -> Optional[int]:
+        """Save trained model to database (archives old models with same protocol/type/version)"""
+        try:
+            # Serialize model
+            model_binary = pickle.dumps(model_object)
+
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    # Delete any existing models with same protocol, model_type, version
+                    cur.execute("""
+                        DELETE FROM trained_models
+                        WHERE protocol = %s AND model_type = %s AND version = %s
+                    """, (protocol, model_type, version))
+
+                    # Now insert the new model
+                    cur.execute("""
+                        INSERT INTO trained_models
+                        (protocol, model_type, model_binary, metadata, version, status,
+                         training_samples, test_samples, features_count, feature_names,
+                         contamination, anomaly_rate, score_mean, score_std, score_min, score_max,
+                         score_percentiles, training_timestamp)
+                        VALUES (%s, %s, %s, %s, %s, 'active', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                        RETURNING id
+                    """, (protocol, model_type, psycopg2.Binary(model_binary), Json(metadata or {}),
+                          version, training_samples, test_samples, features_count, Json(feature_names or []),
+                          contamination, anomaly_rate, score_mean, score_std, score_min, score_max,
+                          Json(score_percentiles or {})))
+
+                    model_id = cur.fetchone()[0]
+                    conn.commit()
+
+                    logger.info(f"✅ Saved {model_type} model for {protocol} (ID: {model_id})")
+                    return model_id
+
+        except Exception as e:
+            logger.error(f"❌ Failed to save model {protocol}/{model_type}: {e}")
+            return None
+
+    def load_latest_model(self, protocol: str, model_type: str) -> Optional[Dict[str, Any]]:
+        """Load latest model from database with metadata"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        SELECT model_binary, metadata, training_samples,
+                               features_count, feature_names
+                        FROM trained_models
+                        WHERE protocol = %s AND model_type = %s AND status = 'active'
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                    """, (protocol, model_type))
+
+                    result = cur.fetchone()
+                    if result:
+                        model_object = pickle.loads(bytes(result[0]))
+                        metadata = result[1] or {}
+                        training_samples = result[2]
+                        features_count = result[3]
+                        feature_names = result[4] or []
+
+                        # Enhance metadata with feature information
+                        if feature_names and 'feature_columns' not in metadata:
+                            metadata['feature_columns'] = feature_names
+                        if training_samples and 'training_samples' not in metadata:
+                            metadata['training_samples'] = training_samples
+
+                        logger.info(f"✅ Loaded {model_type} model for {protocol}")
+                        return {
+                            'model': model_object,
+                            'metadata': metadata
+                        }
+                    else:
+                        logger.warning(f"⚠️ No model found for {protocol}/{model_type}")
+                        return None
+
+        except Exception as e:
+            logger.error(f"❌ Failed to load model {protocol}/{model_type}: {e}")
+            return None
+
+    def load_model(self, protocol: str, model_type: str) -> Tuple[Optional[Any], Dict[str, Any]]:
+        """Load model from database - returns (model, metadata) tuple"""
+        try:
+            result = self.load_latest_model(protocol, model_type)
+            if result:
+                return result['model'], result['metadata']
+            return None, {}
+        except Exception as e:
+            logger.error(f"❌ Failed to load model {protocol}/{model_type}: {e}")
+            return None, {}
+
+    def get_active_models(self) -> List[Dict[str, Any]]:
+        """Get list of all active models"""
+        try:
+            results = self.execute_query("""
+                SELECT DISTINCT protocol, model_type
+                FROM trained_models
+                WHERE status = 'active'
+                ORDER BY protocol, model_type
+            """, fetch_all=True)
+
+            return results if results else []
+        except Exception as e:
+            logger.error(f"❌ Failed to get active models: {e}")
+            return []
+
+    def save_scaler(self, protocol: str, scaler_object: Any, version: int = 1) -> Optional[int]:
+        """Save scaler to database"""
+        try:
+            scaler_binary = pickle.dumps(scaler_object)
+
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO model_scalers
+                        (protocol, scaler_binary, version)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (protocol) DO UPDATE
+                        SET scaler_binary = EXCLUDED.scaler_binary,
+                            version = EXCLUDED.version,
+                            created_at = CURRENT_TIMESTAMP
+                        RETURNING id
+                    """, (protocol, psycopg2.Binary(scaler_binary), version))
+
+                    scaler_id = cur.fetchone()[0]
+                    conn.commit()
+
+                    logger.info(f"✅ Saved scaler for {protocol} (ID: {scaler_id})")
+                    return scaler_id
+
+        except Exception as e:
+            logger.error(f"❌ Failed to save scaler for {protocol}: {e}")
+            return None
+
+    def load_scaler(self, protocol: str) -> Optional[Dict[str, Any]]:
+        """Load scaler from database"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        SELECT scaler_binary FROM model_scalers
+                        WHERE protocol = %s
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                    """, (protocol,))
+
+                    result = cur.fetchone()
+                    if result:
+                        scaler_object = pickle.loads(bytes(result[0]))
+                        logger.info(f"✅ Loaded scaler for {protocol}")
+                        return {
+                            'scaler': scaler_object
+                        }
+                    else:
+                        logger.warning(f"⚠️ No scaler found for {protocol}")
+                        return None
+
+        except Exception as e:
+            logger.error(f"❌ Failed to load scaler for {protocol}: {e}")
+            return None
+
+    # =========================================================================
+    # ANOMALY DETECTION
+    # =========================================================================
+
+    def insert_anomaly(self, timestamp, protocol: str, detection_method: str,
+                      severity: str = 'medium',
+                      source_ip: str = None, dest_ip: str = None,
+                      source_port: int = None, dest_port: int = None,
+                      anomaly_type: str = 'unknown', if_score: float = None,
+                      slips_score: float = None, rule_reasons: List = None,
+                      explanation: str = None, raw_log_data: Dict = None,
+                      is_whitelisted: bool = False, whitelist_reason: str = None,
+                      source_file: str = None, line_number: int = None) -> Optional[int]:
+        """Insert anomaly detection result"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO anomalies
+                        (timestamp, protocol, detection_method, severity,
+                         source_ip, dest_ip, source_port, dest_port, anomaly_type,
+                         if_score, slips_score, rule_reasons, explanation, raw_log_data,
+                         is_whitelisted, whitelist_reason, source_file, line_number)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING id
+                    """, (timestamp, protocol, detection_method, severity,
+                          source_ip, dest_ip, source_port, dest_port, anomaly_type,
+                          if_score, slips_score, Json(rule_reasons or []), explanation,
+                          Json(raw_log_data or {}), is_whitelisted, whitelist_reason,
+                          source_file, line_number))
+
+                    anomaly_id = cur.fetchone()[0]
+                    conn.commit()
+                    return anomaly_id
+
+        except Exception as e:
+            logger.error(f"❌ Failed to insert anomaly: {e}")
+            return None
+
+    def insert_heuristic_detection(self, detection_type: str, timestamp,
+                                   source_ip: str = None, dest_ip: str = None,
+                                   protocol: str = None,
+                                   severity: str = 'medium',
+                                   details: Dict = None) -> Optional[int]:
+        """Insert heuristic detection result"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO heuristic_detections
+                        (detection_type, timestamp, source_ip, dest_ip, protocol,
+                         severity, details)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        RETURNING id
+                    """, (detection_type, timestamp, source_ip, dest_ip, protocol,
+                          severity, Json(details or {})))
+
+                    detection_id = cur.fetchone()[0]
+                    conn.commit()
+                    return detection_id
+
+        except Exception as e:
+            logger.error(f"❌ Failed to insert heuristic detection: {e}")
+            return None
+
+    def mark_false_positive(self, anomaly_id: str, reason: str, marked_by: str = None) -> bool:
+        """Mark anomaly as false positive"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        UPDATE anomalies
+                        SET is_false_positive = TRUE,
+                            false_positive_reason = %s,
+                            marked_by = %s::uuid,
+                            marked_at = CURRENT_TIMESTAMP
+                        WHERE id = %s::uuid
+                    """, (reason, marked_by, anomaly_id))
+                    conn.commit()
+                    return True
+        except Exception as e:
+            logger.error(f"❌ Failed to mark false positive: {e}")
+            return False
+
+    # =========================================================================
+    # FILE POSITION TRACKING (for incremental reading)
+    # =========================================================================
+
+    def save_file_position(self, file_path: str, last_position: int, file_size: int = None, last_modified = None):
+        """Save file reading position for incremental processing"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO file_positions (file_path, last_position, file_size, last_modified)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (file_path)
+                        DO UPDATE SET
+                            last_position = EXCLUDED.last_position,
+                            file_size = EXCLUDED.file_size,
+                            last_modified = EXCLUDED.last_modified,
+                            updated_at = CURRENT_TIMESTAMP
+                    """, (file_path, last_position, file_size, last_modified))
+                    conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to save file position: {e}")
+
+    def get_file_position(self, file_path: str) -> Optional[int]:
+        """Get last read position for a file"""
+        try:
+            result = self.execute_query("""
+                SELECT last_position FROM file_positions
+                WHERE file_path = %s
+            """, (file_path,), fetch_one=True)
+
+            return result['last_position'] if result else 0
+        except Exception as e:
+            logger.error(f"❌ Failed to get file position: {e}")
+            return 0
+
+    # =========================================================================
+    # STATISTICS & DASHBOARD
+    # =========================================================================
+
+    def get_dashboard_stats(self) -> Dict[str, Any]:
+        """Get dashboard statistics"""
+        try:
+            stats = {}
+
+            # Anomalies in last 24 hours
+            result = self.execute_query("""
+                SELECT COUNT(*) as count FROM anomalies
+                WHERE timestamp > NOW() - INTERVAL '24 hours'
+            """, fetch_one=True)
+            stats['anomalies_24h'] = result['count'] if result else 0
+
+            # Active hosts
+            result = self.execute_query("""
+                SELECT COUNT(DISTINCT source_ip) as count FROM anomalies
+                WHERE timestamp > NOW() - INTERVAL '24 hours'
+            """, fetch_one=True)
+            stats['active_hosts_24h'] = result['count'] if result else 0
+
+            # Critical severity anomalies
+            result = self.execute_query("""
+                SELECT COUNT(*) as count FROM anomalies
+                WHERE severity = 'critical' AND timestamp > NOW() - INTERVAL '24 hours'
+            """, fetch_one=True)
+            stats['critical_anomalies_24h'] = result['count'] if result else 0
+
+            return stats
+
+        except Exception as e:
+            logger.error(f"❌ Failed to get dashboard stats: {e}")
+            return {}
+
+    # =========================================================================
+    # TRAINING & DETECTION LOGGING
+    # =========================================================================
+
+    def log_training_session(self, protocol: str, status: str = 'completed',
+                            samples_count: int = None, training_duration: float = None,
+                            model_version: int = 1, log_level: str = 'INFO',
+                            message: str = None, session_id: str = None) -> Optional[int]:
+        """Log training session to training_logs table"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO training_logs
+                        (protocol, log_level, message, session_id, timestamp)
+                        VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+                        RETURNING id
+                    """, (protocol, log_level,
+                          message or f"Training {status}: {samples_count} samples, duration: {training_duration}s",
+                          session_id))
+
+                    log_id = cur.fetchone()[0]
+                    conn.commit()
+                    return log_id
+
+        except Exception as e:
+            logger.error(f"❌ Failed to log training session: {e}")
+            return None
+
+    def log_detection_event(self, protocol: str, log_level: str = 'INFO',
+                           message: str = None, session_id: str = None,
+                           details: Dict = None) -> Optional[int]:
+        """Log detection event to detection_logs table"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO detection_logs
+                        (protocol, log_level, message, session_id, details, timestamp)
+                        VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                        RETURNING id
+                    """, (protocol, log_level, message, session_id, Json(details or {})))
+
+                    log_id = cur.fetchone()[0]
+                    conn.commit()
+                    return log_id
+
+        except Exception as e:
+            logger.error(f"❌ Failed to log detection event: {e}")
+            return None
+
+    # =========================================================================
+    # RULES MANAGEMENT
+    # =========================================================================
+
+    def save_rule(self, rule_id: str, rule_name: str, protocol: str,
+                  rule_type: str, conditions: Dict, actions: Dict,
+                  severity: str = 'medium', enabled: bool = True,
+                  description: str = None) -> Optional[int]:
+        """Save detection rule to database"""
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO detection_rules
+                        (rule_id, rule_name, protocol, rule_type, conditions, actions,
+                         severity, enabled, description)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (rule_id) DO UPDATE SET
+                            rule_name = EXCLUDED.rule_name,
+                            protocol = EXCLUDED.protocol,
+                            rule_type = EXCLUDED.rule_type,
+                            conditions = EXCLUDED.conditions,
+                            actions = EXCLUDED.actions,
+                            severity = EXCLUDED.severity,
+                            enabled = EXCLUDED.enabled,
+                            description = EXCLUDED.description,
+                            updated_at = CURRENT_TIMESTAMP
+                        RETURNING id
+                    """, (rule_id, rule_name, protocol, rule_type,
+                          Json(conditions), Json(actions), severity, enabled, description))
+
+                    rule_db_id = cur.fetchone()[0]
+                    conn.commit()
+                    return rule_db_id
+
+        except Exception as e:
+            logger.error(f"❌ Failed to save rule {rule_id}: {e}")
+            return None
+
+    def load_all_rules(self, protocol: str = None, enabled_only: bool = True) -> List[Dict[str, Any]]:
+        """Load detection rules from database"""
+        try:
+            if protocol:
+                if enabled_only:
+                    query = """
+                        SELECT rule_id, rule_name, protocol, rule_type, conditions, actions,
+                               severity, enabled, description
+                        FROM detection_rules
+                        WHERE protocol = %s AND enabled = TRUE
+                        ORDER BY protocol, rule_name
+                    """
+                    results = self.execute_query(query, (protocol,), fetch_all=True)
+                else:
+                    query = """
+                        SELECT rule_id, rule_name, protocol, rule_type, conditions, actions,
+                               severity, enabled, description
+                        FROM detection_rules
+                        WHERE protocol = %s
+                        ORDER BY protocol, rule_name
+                    """
+                    results = self.execute_query(query, (protocol,), fetch_all=True)
+            else:
+                if enabled_only:
+                    query = """
+                        SELECT rule_id, rule_name, protocol, rule_type, conditions, actions,
+                               severity, enabled, description
+                        FROM detection_rules
+                        WHERE enabled = TRUE
+                        ORDER BY protocol, rule_name
+                    """
+                    results = self.execute_query(query, fetch_all=True)
+                else:
+                    query = """
+                        SELECT rule_id, rule_name, protocol, rule_type, conditions, actions,
+                               severity, enabled, description
+                        FROM detection_rules
+                        ORDER BY protocol, rule_name
+                    """
+                    results = self.execute_query(query, fetch_all=True)
+
+            return results if results else []
+
+        except Exception as e:
+            logger.error(f"❌ Failed to load rules: {e}")
+            return []
+
+    def migrate_rules_from_yaml(self, yaml_path: str) -> bool:
+        """Migrate rules from YAML file to database"""
+        try:
+            import yaml
+
+            with open(yaml_path, 'r', encoding='utf-8') as f:
+                rules_data = yaml.safe_load(f)
+
+            if not rules_data or 'protocols' not in rules_data:
+                logger.error("❌ Invalid rules.yaml format")
+                return False
+
+            rules_count = 0
+            for protocol, protocol_rules in rules_data['protocols'].items():
+                if not protocol_rules or 'rules' not in protocol_rules:
+                    continue
+
+                for rule in protocol_rules['rules']:
+                    rule_id = f"{protocol}_{rule.get('name', 'unnamed')}".replace(' ', '_').lower()
+
+                    self.save_rule(
+                        rule_id=rule_id,
+                        rule_name=rule.get('name', 'Unnamed'),
+                        protocol=protocol,
+                        rule_type=rule.get('type', 'heuristic'),
+                        conditions=rule.get('condition', {}),
+                        actions=rule.get('action', {}),
+                        severity=rule.get('severity', 'medium'),
+                        enabled=rule.get('enabled', True),
+                        description=rule.get('description', '')
+                    )
+                    rules_count += 1
+
+            logger.info(f"✅ Migrated {rules_count} rules from {yaml_path} to database")
+            return True
+
+        except Exception as e:
+            logger.error(f"❌ Failed to migrate rules from YAML: {e}")
+            return False
+
+    def close(self):
+        """Close all connections in the pool"""
+        if self.pool:
+            self.pool.closeall()
+            logger.info("✅ Database connection pool closed")
+
+
+# Singleton instance
+_db_instance = None
+
+
+def get_db() -> Database:
+    """Get singleton database instance"""
+    global _db_instance
+    if _db_instance is None:
+        _db_instance = Database()
+    return _db_instance
+
+
+# Example usage
+if __name__ == "__main__":
+    print("\n" + "="*70)
+    print("DATABASE MODULE - TESTING")
+    print("="*70 + "\n")
+
+    try:
+        db = get_db()
+
+        # Test connection
+        if db.test_connection():
+            print("[OK] Database connection successful!")
+
+            # Test configuration
+            db.save_config('test_key', {'value': 'test'}, 'test', 'Test config')
+            config = db.load_config('test_key')
+            print(f"[OK] Config test: {config}")
+
+            # Get stats
+            stats = db.get_dashboard_stats()
+            print(f"[OK] Dashboard stats: {stats}")
+
+        else:
+            print("[ERROR] Database connection failed!")
+
+    except Exception as e:
+        print(f"[ERROR] Error: {e}")
