@@ -428,8 +428,8 @@ Examples:
   # Auto-discover date folders and train models (recommended)
   python train.py --data /home/ubuntu/NSA --auto-discover --train
   
-  # Train models and detect anomalies on specific folders
-  python train.py --data /path/to/zeek/logs --train --detect
+# Train and detect models  on specific folders
+  python train.py --data /path/to/zeek/logs --train --detect 
   
   # Only train models on specific folders
   python train.py --data /path/to/zeek/logs --train

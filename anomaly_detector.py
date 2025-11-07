@@ -22,6 +22,7 @@ import ipaddress
 from urllib.parse import urlparse
 import re
 import fnmatch
+import yaml  # NEW: For loading rules.yaml
 from database import get_db
 
 # Configure logging
@@ -39,7 +40,8 @@ class AnomalyDetector:
     
     def __init__(self, models_dir: str = "trained_models",
                  results_dir: str = "detection_results",
-                 config_path: str = "comprehensive_thresholds.json"):
+                 config_path: str = "comprehensive_thresholds.json",
+                 rules_path: str = "rules.yaml"):
         self.models_dir = Path(models_dir)
         self.results_dir = Path(results_dir)
         self.results_dir.mkdir(exist_ok=True)
@@ -64,6 +66,11 @@ class AnomalyDetector:
         self.thresholds = self.config.get('detection_thresholds', {})
         self.ml_thresholds = self.config.get('ml_thresholds', {})
         self.interpretation_guidelines = self.config.get('interpretation_guidelines', {})
+
+        # Load rules from rules.yaml (NEW - for rule-based detection)
+        self.rules_path = rules_path
+        self.rules = self._load_rules_from_yaml()
+        logger.info(f"✅ Loaded {len(self.rules)} rules from {rules_path}")
         
         # False positive reduction configuration
         self.fp_config = self.config.get('false_positive_reduction', {})
@@ -90,6 +97,28 @@ class AnomalyDetector:
             'auto_excluded': 0
         }
         
+    def _load_rules_from_yaml(self) -> list:
+        """Load detection rules from rules.yaml"""
+        try:
+            if not os.path.exists(self.rules_path):
+                logger.warning(f"⚠️ Rules file not found: {self.rules_path}, using empty rules")
+                return []
+
+            with open(self.rules_path, 'r', encoding='utf-8') as f:
+                rules_data = yaml.safe_load(f)
+
+            if not rules_data or 'rules' not in rules_data:
+                logger.warning(f"⚠️ No rules found in {self.rules_path}")
+                return []
+
+            rules = rules_data.get('rules', [])
+            logger.info(f"📋 Successfully loaded {len(rules)} rules from {self.rules_path}")
+            return rules
+
+        except Exception as e:
+            logger.error(f"❌ Error loading rules from {self.rules_path}: {e}")
+            return []
+
     def _load_file_positions(self):
         """Load saved file positions from database"""
         try:
@@ -402,37 +431,72 @@ class AnomalyDetector:
                 'protocols_processed': [],
                 'timestamp': datetime.now().isoformat()
             }
-            
+
+            # Log available trained models
+            iso_protocols = list(self.isolation_forest_models.keys())
+            slips_protocols = list(self.slips_ocsvm_models.keys())
+            all_protocols = list(set(iso_protocols + slips_protocols))
+            logger.info(f"🎯 Trained models available for {len(all_protocols)} protocols:")
+            for p in sorted(all_protocols):
+                models = []
+                if p in iso_protocols:
+                    models.append("IsolationForest")
+                if p in slips_protocols:
+                    models.append("SLIPS-SVM")
+                logger.info(f"   ✅ {p}: {' + '.join(models)}")
+
+            # Discover all log files and group by protocol
+            protocol_files_map = {}
+
             for data_path in data_paths:
                 if os.path.isdir(data_path):
-                    # Process directory
-                    for protocol_full in self.isolation_forest_models.keys():
-                        # Match files for this specific protocol model
-                        # Files can be: protocol.log, protocol.log.gz, or protocol.XX_XX_XX-YY_YY_YY.log.gz
-                        protocol_files = []
-                        for f in os.listdir(data_path):
-                            # Match exact protocol with timestamp: conn.00_00_00-01_00_00.log.gz
-                            if f.startswith(protocol_full) and (f.endswith('.log') or f.endswith('.log.gz')):
-                                protocol_files.append(f)
+                    logger.info(f"📂 Discovering log files in: {data_path}")
 
-                        if protocol_files:
-                            results['protocols_processed'].append(protocol_full)
-                            logger.info(f"📄 Processing {len(protocol_files)} files for {protocol_full}")
+                    all_files = os.listdir(data_path)
+                    log_files = [f for f in all_files if f.endswith('.log') or f.endswith('.log.gz')]
+                    logger.info(f"📄 Found {len(log_files)} log files in directory")
 
-                            # Process each file
-                            for file_name in protocol_files:
-                                file_path = os.path.join(data_path, file_name)
-                                file_results = self._process_single_file(file_path, protocol_full)
+                    if not log_files:
+                        logger.warning(f"⚠️  No .log or .log.gz files found in {data_path}")
+                        continue
 
-                                # Save anomalies to database
-                                file_anomalies = file_results.get('anomalies', [])
-                                for anomaly in file_anomalies:
-                                    self._save_anomaly_to_db(anomaly)
+                    for file_name in log_files:
+                        # Extract protocol from filename (removes timestamp suffixes)
+                        protocol = self._extract_protocol_from_filename(file_name)
+                        logger.info(f"🔍 File: {file_name} → Extracted protocol: '{protocol}'")
 
-                                results['anomalies'].extend(file_anomalies)
-                                results['total_processed'] += file_results.get('total_processed', 0)
+                        # Check if we have a trained model for this protocol
+                        if protocol in self.isolation_forest_models or protocol in self.slips_ocsvm_models:
+                            file_path = os.path.join(data_path, file_name)
+
+                            if protocol not in protocol_files_map:
+                                protocol_files_map[protocol] = []
+                            protocol_files_map[protocol].append(file_path)
+                            logger.info(f"   ✅ MATCHED! Will process with {protocol} models")
+                        else:
+                            logger.warning(f"   ⏭️  SKIPPED! No trained model for protocol '{protocol}'")
+
+            # Process files by protocol
+            for protocol, file_paths in protocol_files_map.items():
+                results['protocols_processed'].append(protocol)
+                logger.info(f"📄 Processing {len(file_paths)} file(s) for protocol: {protocol.upper()}")
+
+                for file_path in file_paths:
+                    logger.info(f"  🔍 Processing: {os.path.basename(file_path)}")
+                    file_results = self._process_single_file(file_path, protocol)
+
+                    # Save anomalies to database
+                    file_anomalies = file_results.get('anomalies', [])
+                    for anomaly in file_anomalies:
+                        self._save_anomaly_to_db(anomaly)
+
+                    results['anomalies'].extend(file_anomalies)
+                    results['total_processed'] += file_results.get('total_processed', 0)
+
+                    logger.info(f"  ✅ Processed {file_results.get('total_processed', 0)} records, found {len(file_anomalies)} anomalies")
 
             logger.info(f"✅ Detection complete: {len(results['anomalies'])} anomalies found and saved to database")
+            logger.info(f"📊 Protocols processed: {', '.join(results['protocols_processed'])}")
             return results
         except Exception as e:
             logger.error(f"❌ Error in detect_anomalies: {e}")
@@ -588,17 +652,26 @@ class AnomalyDetector:
             return []
     
     def _extract_protocol_from_filename(self, filename: str) -> str:
-        """Extract protocol name from filename"""
-        # Remove timestamp and extension
-        base_name = filename.replace('.log', '')
-        
-        # Handle timestamped files (e.g., conn.12:00:00-13:00:00.log)
-        if '%3A' in base_name or ':' in base_name:
+        """Extract protocol name from filename, removing timestamp suffixes"""
+        # Remove extension first
+        base_name = filename.replace('.log.gz', '').replace('.log', '')
+
+        # Handle timestamped files in various formats:
+        # - conn.12:00:00-13:00:00
+        # - conn.00_00_00-01_00_00
+        # - conn%3A12%3A00%3A00-13%3A00%3A00
+        if '%3A' in base_name or ':' in base_name or '_' in base_name:
             parts = base_name.split('.')
             if len(parts) >= 2:
-                return parts[0].lower()
-        
-        return base_name.lower()
+                # First part is the protocol
+                protocol = parts[0].lower()
+                logger.debug(f"Extracted protocol '{protocol}' from timestamped filename '{filename}'")
+                return protocol
+
+        # Simple filename without timestamp
+        protocol = base_name.lower()
+        logger.debug(f"Extracted protocol '{protocol}' from filename '{filename}'")
+        return protocol
     
     def _process_protocol_content(self, protocol: str, content_data: Dict):
         """Process new content for a specific protocol"""
@@ -682,15 +755,22 @@ class AnomalyDetector:
     def _get_field_names(self, protocol: str) -> List[str]:
         """Get field names for a protocol from metadata or defaults"""
         try:
-            # Try to get from metadata first
+            # Try to get from database metadata first (NEW: primary source)
+            if protocol in self.metadata:
+                zeek_field_names = self.metadata[protocol].get('zeek_field_names')
+                if zeek_field_names:
+                    logger.info(f"✅ Using Zeek field names from database for {protocol}: {len(zeek_field_names)} fields")
+                    return zeek_field_names
+
+            # Fallback: Try to get from file metadata
             metadata_file = self.models_dir / protocol / 'metadata.json'
             if metadata_file.exists():
                 with open(metadata_file, 'r') as f:
                     metadata = json.load(f)
-                field_names = metadata.get('field_names', [])
-                if field_names:
-                    logger.info(f"✅ Using field names from metadata for {protocol}: {len(field_names)} fields")
-                    return field_names
+                zeek_field_names = metadata.get('zeek_field_names') or metadata.get('field_names', [])
+                if zeek_field_names:
+                    logger.info(f"✅ Using field names from file metadata for {protocol}: {len(zeek_field_names)} fields")
+                    return zeek_field_names
             
             # Fallback to common field names - COMPLETE MAPPING
             common_fields = {
@@ -943,7 +1023,12 @@ class AnomalyDetector:
             if protocol in self.isolation_forest_models:
                 iso_scores = self.isolation_forest_models[protocol].score_samples(X_scaled)
                 iso_threshold = self.ml_thresholds['isolation_forest']['anomaly_score_threshold']
-                
+
+                # DIAGNOSTIC: Log score statistics
+                logger.info(f"🔍 {protocol.upper()} Isolation Forest Scores:")
+                logger.info(f"   Min: {iso_scores.min():.4f}, Max: {iso_scores.max():.4f}, Mean: {iso_scores.mean():.4f}")
+                logger.info(f"   Threshold: {iso_threshold}, Samples below threshold: {(iso_scores < iso_threshold).sum()}/{len(iso_scores)}")
+
                 for idx, score in enumerate(iso_scores):
                     if score < iso_threshold:
                         row_data = df.iloc[idx].to_dict()
@@ -1003,7 +1088,12 @@ class AnomalyDetector:
             if protocol in self.slips_ocsvm_models:
                 slips_scores = self.slips_ocsvm_models[protocol].score_samples(X_scaled)
                 slips_threshold = self.ml_thresholds['slips_ocsvm']['anomaly_score_threshold']
-                
+
+                # DIAGNOSTIC: Log score statistics
+                logger.info(f"🔍 {protocol.upper()} SLIPS OCSVM Scores:")
+                logger.info(f"   Min: {slips_scores.min():.4f}, Max: {slips_scores.max():.4f}, Mean: {slips_scores.mean():.4f}")
+                logger.info(f"   Threshold: {slips_threshold}, Samples below threshold: {(slips_scores < slips_threshold).sum()}/{len(slips_scores)}")
+
                 for idx, score in enumerate(slips_scores):
                     if score < slips_threshold:
                         row_data = df.iloc[idx].to_dict()
@@ -1109,28 +1199,139 @@ class AnomalyDetector:
             return 'medium'
     
     def _apply_rule_based_detection(self, protocol: str, df: pd.DataFrame, file_paths: List[str]) -> List[Dict]:
-        """Apply rule-based detection"""
+        """Apply rule-based detection using rules.yaml"""
         anomalies = []
-        
+
         try:
-            if protocol == 'conn':
-                anomalies.extend(self._detect_conn_anomalies(df, file_paths))
-            elif protocol == 'dns':
-                anomalies.extend(self._detect_dns_anomalies(df, file_paths))
-            elif protocol == 'http':
-                anomalies.extend(self._detect_http_anomalies(df, file_paths))
-            elif protocol == 'ssl':
-                anomalies.extend(self._detect_ssl_anomalies(df, file_paths))
-            elif protocol == 'ssh':
-                anomalies.extend(self._detect_ssh_anomalies(df, file_paths))
-            else:
-                # Generic detection for other protocols
-                anomalies.extend(self._detect_generic_anomalies(df, file_paths, protocol))
-                
+            # NEW: Apply rules from rules.yaml
+            yaml_anomalies = self._apply_yaml_rules(protocol, df, file_paths)
+            anomalies.extend(yaml_anomalies)
+
+            # LEGACY: Keep hardcoded detection as fallback if no yaml rules match
+            if not yaml_anomalies:
+                if protocol == 'conn':
+                    anomalies.extend(self._detect_conn_anomalies(df, file_paths))
+                elif protocol == 'dns':
+                    anomalies.extend(self._detect_dns_anomalies(df, file_paths))
+                elif protocol == 'http':
+                    anomalies.extend(self._detect_http_anomalies(df, file_paths))
+                elif protocol == 'ssl':
+                    anomalies.extend(self._detect_ssl_anomalies(df, file_paths))
+                elif protocol == 'ssh':
+                    anomalies.extend(self._detect_ssh_anomalies(df, file_paths))
+                else:
+                    # Generic detection for other protocols
+                    anomalies.extend(self._detect_generic_anomalies(df, file_paths, protocol))
+
         except Exception as e:
             logger.error(f"❌ Error in rule-based detection for {protocol}: {e}")
-        
+
         return anomalies
+
+    def _apply_yaml_rules(self, protocol: str, df: pd.DataFrame, file_paths: List[str]) -> List[Dict]:
+        """Apply rules from rules.yaml to dataframe"""
+        anomalies = []
+
+        try:
+            # Filter rules for this protocol
+            protocol_rules = [r for r in self.rules
+                            if r.get('enabled', True)
+                            and protocol.lower() in [p.lower() for p in r.get('protocols', [])]]
+
+            if not protocol_rules:
+                logger.debug(f"No YAML rules found for protocol: {protocol}")
+                return []
+
+            logger.info(f"🔍 Applying {len(protocol_rules)} YAML rules for {protocol}")
+
+            for rule in protocol_rules:
+                rule_id = rule.get('id', 'unknown')
+                rule_type = rule.get('type', 'row')
+
+                if rule_type == 'row':
+                    # Row-based rules: check conditions on each row
+                    conditions = rule.get('where', [])
+                    if not conditions:
+                        continue
+
+                    for idx, row in df.iterrows():
+                        if self._check_rule_conditions(row, conditions):
+                            anomaly = self._create_rule_anomaly(
+                                protocol, row, file_paths,
+                                reasons=[f"Rule '{rule_id}' triggered"],
+                                severity=rule.get('severity', 'medium'),
+                                actual_values={},
+                                threshold_values={}
+                            )
+                            anomalies.append(anomaly)
+
+                elif rule_type == 'builtin':
+                    # Builtin rules are handled separately (would need state tracking)
+                    logger.debug(f"Builtin rule '{rule_id}' requires state tracking - skipping in basic detection")
+
+            logger.info(f"✅ YAML rules detected {len(anomalies)} anomalies for {protocol}")
+
+        except Exception as e:
+            logger.error(f"❌ Error applying YAML rules for {protocol}: {e}")
+
+        return anomalies
+
+    def _check_rule_conditions(self, row: pd.Series, conditions: list) -> bool:
+        """Check if row matches all rule conditions"""
+        try:
+            for cond in conditions:
+                col = cond.get('col')
+                op = cond.get('op')
+                value = cond.get('value')
+
+                if col not in row or pd.isna(row[col]):
+                    return False
+
+                row_val = row[col]
+
+                # Convert types if needed
+                try:
+                    if isinstance(value, (int, float)):
+                        row_val = float(row_val)
+                    elif isinstance(value, str):
+                        row_val = str(row_val)
+                except:
+                    return False
+
+                # Apply operator
+                if op == '>=':
+                    if not (row_val >= value):
+                        return False
+                elif op == '>':
+                    if not (row_val > value):
+                        return False
+                elif op == '<=':
+                    if not (row_val <= value):
+                        return False
+                elif op == '<':
+                    if not (row_val < value):
+                        return False
+                elif op == '==':
+                    if not (row_val == value):
+                        return False
+                elif op == '!=':
+                    if not (row_val != value):
+                        return False
+                elif op == 'in':
+                    if row_val not in value:
+                        return False
+                elif op == 'not_in':
+                    if row_val in value:
+                        return False
+                else:
+                    logger.warning(f"Unknown operator: {op}")
+                    return False
+
+            return True  # All conditions passed
+
+        except Exception as e:
+            logger.debug(f"Error checking rule conditions: {e}")
+            return False
     
     def _detect_conn_anomalies(self, df: pd.DataFrame, file_paths: List[str]) -> List[Dict]:
         """Detect connection anomalies with false positive reduction"""

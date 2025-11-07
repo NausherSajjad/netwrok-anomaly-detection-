@@ -211,18 +211,22 @@ class ZeekDataProcessor:
                     if file.endswith('.log') or file.endswith('.log.gz'):
                         # Extract protocol name from filename
                         base_name = file.replace('.log.gz', '').replace('.log', '')
-                        
-                        # Handle timestamped files (e.g., conn.12:00:00-13:00:00.log.gz)
-                        if '%3A' in base_name or ':' in base_name:
-                            # Extract protocol from timestamped filename
+
+                        # Handle timestamped files in various formats:
+                        # - conn.12:00:00-13:00:00
+                        # - conn.00_00_00-01_00_00 (most common)
+                        # - conn%3A12%3A00%3A00-13%3A00%3A00
+                        if '%3A' in base_name or ':' in base_name or '_' in base_name:
+                            # Extract protocol from timestamped filename (first part before dot)
                             parts = base_name.split('.')
                             if len(parts) >= 2:
                                 protocol = parts[0]
                             else:
-                                protocol = base_name.split('%3A')[0].split(':')[0]
+                                # Fallback for malformed names
+                                protocol = base_name.split('%3A')[0].split(':')[0].split('_')[0]
                         else:
                             protocol = base_name
-                        
+
                         # Clean protocol name
                         protocol = protocol.lower().strip()
                         

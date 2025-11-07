@@ -214,6 +214,21 @@ class ModelTrainer:
         
         return results
     
+    def _extract_zeek_field_names(self, file_path: str) -> Optional[List[str]]:
+        """Extract original Zeek field names from log file header (minimal helper)"""
+        try:
+            import gzip
+            opener = gzip.open if file_path.endswith('.gz') else open
+            with opener(file_path, 'rt', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    if line.startswith('#fields'):
+                        return line.strip().split('\t')[1:]
+                    elif not line.startswith('#'):
+                        break
+        except Exception as e:
+            logger.debug(f"Could not extract field names from {file_path}: {e}")
+        return None
+
     def _train_dual_models(self, protocol: str, file_paths: List[str]) -> Dict[str, Any]:
         """
         Train both Isolation Forest and SLIPS models for a specific protocol
@@ -221,14 +236,21 @@ class ModelTrainer:
         """
         try:
             logger.info(f"📊 Processing {protocol.upper()} with dual-model approach...")
-            
+
+            # Extract original Zeek field names from first file (for detection phase)
+            zeek_field_names = None
+            if file_paths:
+                zeek_field_names = self._extract_zeek_field_names(file_paths[0])
+                if zeek_field_names:
+                    logger.info(f"✅ Extracted {len(zeek_field_names)} original Zeek field names for {protocol}")
+
             # Special logging for conn protocol
             if protocol == 'conn':
                 logger.info(f"🔍 CONN PROTOCOL DATA PROCESSING:")
                 logger.info(f"   📁 Files: {len(file_paths)}")
                 logger.info(f"   📈 Max samples: {self.max_samples}")
                 logger.info(f"   🎯 Expected features: id.orig_h, id.resp_h, id.resp_p, proto, service, duration, orig_bytes, resp_bytes, conn_state, orig_pkts, resp_pkts")
-            
+
             # Process protocol data
             X, feature_names, total_samples = self.processor.process_protocol_data(
                 protocol, file_paths, self.max_samples
@@ -316,10 +338,10 @@ class ModelTrainer:
             # Save model artifacts
             logger.info(f"  💾 Saving models for {protocol} to {self.models_dir}...")
             save_result = self._save_dual_model_artifacts(
-                protocol, 
-                iso_result.get('model'), 
+                protocol,
+                iso_result.get('model'),
                 slips_result.get('model'),
-                scaler, 
+                scaler,
                 feature_names,
                 {
                     'total_samples_processed': total_samples,
@@ -327,7 +349,8 @@ class ModelTrainer:
                     'test_samples': X_test.shape[0],
                     'features': X.shape[1],
                     'anomaly_ratio': self.anomaly_ratio,
-                    'enhanced_samples': len(X) # No longer enhanced samples
+                    'enhanced_samples': len(X), # No longer enhanced samples
+                    'zeek_field_names': zeek_field_names  # Add original Zeek field names
                 }
             )
             
