@@ -274,9 +274,12 @@ class AnomalyDetector:
                         elif model_type == 'slips_ocsvm':
                             self.slips_ocsvm_models[protocol] = model
 
-                        # Store metadata
+                        # Store metadata (merge if exists)
                         if protocol not in self.metadata:
                             self.metadata[protocol] = metadata
+                        else:
+                            # Merge metadata from both models (IF + SLIPS)
+                            self.metadata[protocol].update(metadata)
 
                         protocols_loaded.add(protocol)
 
@@ -286,9 +289,10 @@ class AnomalyDetector:
             # Load scalers for each protocol
             for protocol in protocols_loaded:
                 try:
-                    scaler = self.db.load_scaler(protocol)
-                    if scaler is not None:
-                        self.scalers[protocol] = scaler
+                    scaler_result = self.db.load_scaler(protocol)
+                    if scaler_result is not None and 'scaler' in scaler_result:
+                        self.scalers[protocol] = scaler_result['scaler']
+                        logger.info(f"  ✅ Loaded scaler for {protocol}")
                 except Exception as e:
                     logger.warning(f"  ⚠️  No scaler found for {protocol}: {e}")
 
@@ -301,7 +305,12 @@ class AnomalyDetector:
                     models.append("IsolationForest")
                 if protocol in self.slips_ocsvm_models:
                     models.append("SLIPS-SVM")
-                logger.info(f"  ✅ {protocol}: {' + '.join(models)}")
+
+                # Check metadata
+                has_metadata = "✅ Metadata" if protocol in self.metadata else "❌ No metadata"
+                feature_count = len(self.metadata.get(protocol, {}).get('feature_names', [])) if protocol in self.metadata else 0
+
+                logger.info(f"  ✅ {protocol}: {' + '.join(models)} | {has_metadata} ({feature_count} features)")
 
         except Exception as e:
             logger.error(f"❌ Error loading models from database: {e}")
@@ -400,6 +409,14 @@ class AnomalyDetector:
 
             # Determine anomaly type
             anomaly_type = anomaly.get('anomaly_type') or anomaly.get('detection_type', 'ml_detection')
+
+            # Validate IP addresses
+            if source_ip and not self._is_valid_ip(source_ip):
+                logger.warning(f"⚠️ Skipping anomaly - invalid source_ip: '{source_ip}'")
+                return  # Skip this anomaly
+            if dest_ip and not self._is_valid_ip(dest_ip):
+                logger.warning(f"⚠️ Skipping anomaly - invalid dest_ip: '{dest_ip}'")
+                return  # Skip this anomaly
 
             # Insert to database
             self.db.insert_anomaly(
@@ -849,13 +866,21 @@ class AnomalyDetector:
     def _extract_features(self, df: pd.DataFrame, protocol: str) -> Tuple[Optional[np.ndarray], List[str]]:
         """Extract features from DataFrame using the same method as training, robust to bad data and field mismatches"""
         try:
-            # Load metadata to get expected feature names
-            metadata_file = self.models_dir / protocol / 'metadata.json'
-            if not metadata_file.exists():
-                logger.warning(f"⚠️ No metadata found for {protocol}, using generic feature extraction")
-                return self._extract_generic_features(df, protocol)
-            with open(metadata_file, 'r') as f:
-                metadata = json.load(f)
+            # Try to get metadata from database first (loaded during initialization)
+            metadata = None
+            if protocol in self.metadata:
+                metadata = self.metadata[protocol]
+                logger.info(f"✅ Using metadata from database for {protocol}")
+            else:
+                # Fallback: Load metadata from file
+                metadata_file = self.models_dir / protocol / 'metadata.json'
+                if not metadata_file.exists():
+                    logger.warning(f"⚠️ No metadata found for {protocol}, using generic feature extraction")
+                    return self._extract_generic_features(df, protocol)
+                with open(metadata_file, 'r') as f:
+                    metadata = json.load(f)
+                logger.info(f"✅ Using metadata from file for {protocol}")
+
             expected_features = metadata.get('feature_names', [])
             if not expected_features:
                 logger.warning(f"⚠️ No feature names in metadata for {protocol}")
@@ -1259,9 +1284,10 @@ class AnomalyDetector:
                             anomaly = self._create_rule_anomaly(
                                 protocol, row, file_paths,
                                 reasons=[f"Rule '{rule_id}' triggered"],
-                                severity=rule.get('severity', 'medium'),
                                 actual_values={},
-                                threshold_values={}
+                                threshold_values={},
+                                idx=idx,
+                                severity=rule.get('severity', 'medium')
                             )
                             anomalies.append(anomaly)
 
@@ -1615,11 +1641,12 @@ class AnomalyDetector:
                 anomalies.append(anomaly)
         return anomalies
     
-    def _create_rule_anomaly(self, protocol: str, row: pd.Series, file_paths: List[str], 
-                           reasons: List[str], actual_values: Dict, threshold_values: Dict, idx: int) -> Dict:
+    def _create_rule_anomaly(self, protocol: str, row: pd.Series, file_paths: List[str],
+                           reasons: List[str], actual_values: Dict, threshold_values: Dict, idx: int,
+                           severity: str = None) -> Dict:
         """Create rule-based anomaly record"""
         file_path = row.attrs.get('file_path', file_paths[0] if file_paths else 'unknown')
-        
+
         # Create explanation
         explanation_parts = []
         for reason in reasons:
@@ -1632,9 +1659,13 @@ class AnomalyDetector:
                     explanation_parts.append(f"Rule violation: {reason}")
             else:
                 explanation_parts.append(f"Rule violation: {reason}")
-        
+
         explanation = "; ".join(explanation_parts)
-        
+
+        # Use provided severity or default logic
+        if severity is None:
+            severity = 'high' if len(reasons) > 1 else 'medium'
+
         return {
             'protocol': protocol,
             'file': file_path,
@@ -1642,7 +1673,7 @@ class AnomalyDetector:
             'fields': row.to_dict(),
             'detection_method': 'rule_based',
             'reasons': reasons,
-            'severity': 'high' if len(reasons) > 1 else 'medium',
+            'severity': severity,
             'timestamp': datetime.now().isoformat(),
             'explanation': explanation,
             'actual_values': actual_values,
@@ -1681,11 +1712,24 @@ class AnomalyDetector:
                 details_dict = dict(anomaly)
                 details_dict['matched_rules'] = anomaly.get('reasons', [])
 
+                # Extract and validate IP addresses
+                fields = anomaly.get('fields', {})
+                source_ip = fields.get('id.orig_h') or fields.get('orig_h')
+                dest_ip = fields.get('id.resp_h') or fields.get('resp_h')
+
+                # Skip if IPs are invalid
+                if source_ip and not self._is_valid_ip(source_ip):
+                    logger.debug(f"Skipping heuristic anomaly - invalid source_ip: {source_ip}")
+                    source_ip = None
+                if dest_ip and not self._is_valid_ip(dest_ip):
+                    logger.debug(f"Skipping heuristic anomaly - invalid dest_ip: {dest_ip}")
+                    dest_ip = None
+
                 self.db.insert_heuristic_detection(
                     detection_type=anomaly.get('detection_method', 'unknown'),
                     timestamp=timestamp_now,
-                    source_ip=anomaly.get('fields', {}).get('id.orig_h'),
-                    dest_ip=anomaly.get('fields', {}).get('id.resp_h'),
+                    source_ip=source_ip,
+                    dest_ip=dest_ip,
                     protocol=protocol,
                     severity=anomaly.get('severity', 'medium'),
                     details=details_dict  # Full anomaly details with matched_rules in JSONB
@@ -1714,22 +1758,46 @@ class AnomalyDetector:
         except Exception as e:
             logger.warning(f"⚠️  Could not save backup file: {e}")
     
+    def _is_valid_ip(self, ip_str: str) -> bool:
+        """Check if string is a valid IP address"""
+        try:
+            import ipaddress
+            ipaddress.ip_address(ip_str)
+            return True
+        except (ValueError, AttributeError):
+            return False
+
     def _write_to_live_log(self, anomalies: List[Dict]):
         """Write anomalies to PostgreSQL database"""
         try:
             timestamp = datetime.now()
 
             for anomaly in anomalies:
+                # Extract IP addresses from fields dict (for ML anomalies) or top level (for rule-based)
+                fields = anomaly.get('fields', {})
+                source_ip = anomaly.get('src_ip') or fields.get('id.orig_h') or fields.get('orig_h')
+                dest_ip = anomaly.get('dst_ip') or fields.get('id.resp_h') or fields.get('resp_h')
+                source_port = anomaly.get('src_port') or fields.get('id.orig_p') or fields.get('orig_p')
+                dest_port = anomaly.get('dst_port') or fields.get('id.resp_p') or fields.get('resp_p')
+
+                # Validate IP addresses - skip if invalid
+                if source_ip and not self._is_valid_ip(source_ip):
+                    logger.warning(f"⚠️ Invalid source_ip '{source_ip}' - skipping anomaly. Fields: {list(fields.keys())[:5]}")
+                    continue
+                if dest_ip and not self._is_valid_ip(dest_ip):
+                    logger.warning(f"⚠️ Invalid dest_ip '{dest_ip}' - skipping anomaly")
+                    continue
+
                 # Insert anomaly into database
                 self.db.insert_anomaly(
                     timestamp=timestamp,
                     protocol=anomaly.get('protocol', 'unknown'),
                     detection_method=anomaly.get('detection_method', 'ml'),
                     severity=anomaly.get('severity', 'medium'),
-                    source_ip=anomaly.get('src_ip'),
-                    dest_ip=anomaly.get('dst_ip'),
-                    source_port=anomaly.get('src_port'),
-                    dest_port=anomaly.get('dst_port'),
+                    source_ip=source_ip,
+                    dest_ip=dest_ip,
+                    source_port=int(source_port) if source_port and str(source_port).isdigit() else None,
+                    dest_port=int(dest_port) if dest_port and str(dest_port).isdigit() else None,
                     anomaly_type=anomaly.get('anomaly_type', 'unknown'),
                     if_score=anomaly.get('if_score'),
                     slips_score=anomaly.get('slips_score'),

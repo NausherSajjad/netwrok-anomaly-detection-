@@ -697,6 +697,8 @@ class ModelTrainer:
                 'model_types': ['isolation_forest', 'slips_ocsvm'],
                 'trained_at': datetime.now().isoformat(),
                 'feature_names': feature_names,
+                'zeek_field_names': metrics.get('zeek_field_names', []),
+                'feature_columns': feature_names,
                 'isolation_forest_config': self.iso_config,
                 'slips_ocsvm_config': self.slips_config,
                 'metrics': metrics,
