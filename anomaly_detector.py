@@ -1349,6 +1349,72 @@ class AnomalyDetector:
                 elif op == 'not_in':
                     if row_val in value:
                         return False
+                elif op == 'contains':
+                    # Case-sensitive substring check
+                    if str(value) not in str(row_val):
+                        return False
+                elif op == 'icontains':
+                    # Case-insensitive substring check
+                    if str(value).lower() not in str(row_val).lower():
+                        return False
+                elif op == 'startswith':
+                    # Check if string starts with value
+                    if not str(row_val).startswith(str(value)):
+                        return False
+                elif op == 'endswith':
+                    # Check if string ends with value
+                    if not str(row_val).endswith(str(value)):
+                        return False
+                elif op == 'is_private_ip':
+                    # Check if IP is private
+                    try:
+                        import ipaddress
+                        ip = ipaddress.ip_address(str(row_val))
+                        is_private = ip.is_private
+                        if value and not is_private:
+                            return False
+                        elif not value and is_private:
+                            return False
+                    except:
+                        return False
+                elif op == 'in_cidrs':
+                    # Check if IP is in CIDR ranges
+                    try:
+                        import ipaddress
+                        ip = ipaddress.ip_address(str(row_val))
+                        in_range = False
+                        for cidr in value:
+                            network = ipaddress.ip_network(cidr, strict=False)
+                            if ip in network:
+                                in_range = True
+                                break
+                        if not in_range:
+                            return False
+                    except:
+                        return False
+                elif op == 'entropy_gt':
+                    # Check if string entropy is greater than threshold
+                    try:
+                        import math
+                        from collections import Counter
+                        string_val = str(row_val)
+                        if not string_val:
+                            return False
+                        counter = Counter(string_val)
+                        length = len(string_val)
+                        entropy = -sum((count/length) * math.log2(count/length) for count in counter.values())
+                        if not (entropy > value):
+                            return False
+                    except:
+                        return False
+                elif op == 'regex':
+                    # Regex pattern matching
+                    try:
+                        import re
+                        if not re.search(str(value), str(row_val)):
+                            return False
+                    except:
+                        return False
                 else:
                     logger.warning(f"Unknown operator: {op}")
                     return False
