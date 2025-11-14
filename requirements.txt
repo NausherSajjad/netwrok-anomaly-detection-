@@ -40,8 +40,9 @@ uvicorn[standard]==0.32.0  # 3.13 compatible
 pydantic==2.9.2            # newer wheel prebuilt for 3.13
 pydantic-settings==2.6.1   # aligned with pydantic 2.9.x
 python-jose[cryptography]==3.3.0
-passlib[bcrypt]==1.7.4
-python-multipart==0.0.9    # includes py313 wheel
+bcrypt==4.1.2               # Python 3.13 compatible, fixes passlib issue
+passlib==1.7.4              # Password hashing (uses bcrypt above)
+python-multipart==0.0.9     # includes py313 wheel
 python-dotenv==1.0.1
 
 ############################################################
@@ -55,4 +56,9 @@ authlib==1.3.2              # 3.13 compatible
 ############################################################
 requests==2.32.3
 aiohttp==3.10.8             # 3.13 compatible
+
+############################################################
+# Scheduler (Auto-retrain)
+############################################################
+apscheduler==3.11.1         # Background job scheduling
 

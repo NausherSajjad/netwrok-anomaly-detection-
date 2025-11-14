@@ -36,17 +36,21 @@ logger = logging.getLogger(__name__)
 def print_banner():
     """Print application banner"""
     banner = """
-    ╔════════════════════════════════════════════════════════════════════════════════════════╗
-    ║                          Network Security Analyzer Training System                     ║
-    ║                                    Standalone Version                                  ║
-    ║                                                                                        ║
-    ║  🛡️  Protocol-specific anomaly detection training                                      ║
-    ║  🤖  Machine learning model training and evaluation                                    ║
-    ║  🔍  Comprehensive anomaly detection and analysis                                      ║
-    ║  📊  Protocol-wise anomaly results and statistics                                      ║
-    ╚════════════════════════════════════════════════════════════════════════════════════════╝
+    ===============================================================================
+                      Network Security Analyzer Training System
+                                Standalone Version
+
+      - Protocol-specific anomaly detection training
+      - Machine learning model training and evaluation
+      - Comprehensive anomaly detection and analysis
+      - Protocol-wise anomaly results and statistics
+    ===============================================================================
     """
-    print(banner)
+    try:
+        print(banner)
+    except UnicodeEncodeError:
+        # Fallback for systems with encoding issues
+        print("Network Security Analyzer Training System - Standalone Version")
 
 def discover_date_folders(parent_dir: str) -> List[str]:
     """

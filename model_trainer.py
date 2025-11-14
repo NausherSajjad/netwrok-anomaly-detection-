@@ -61,8 +61,8 @@ class ModelTrainer:
         self.db = get_db()
         logger.info("✅ Database connection initialized for model training")
 
-        # Initialize data processor with optimizer and database mode
-        self.processor = ZeekDataProcessor(use_database=use_database)
+        # Initialize data processor (automatically connects to DB for config loading)
+        self.processor = ZeekDataProcessor()
         self.processor.optimizer = self.optimizer
 
         # Log mode
@@ -339,8 +339,8 @@ class ModelTrainer:
             logger.info(f"  💾 Saving models for {protocol} to {self.models_dir}...")
             save_result = self._save_dual_model_artifacts(
                 protocol,
-                iso_result.get('model'),
-                slips_result.get('model'),
+                iso_result,  # Pass full result with metrics
+                slips_result,  # Pass full result with metrics
                 scaler,
                 feature_names,
                 {
@@ -447,8 +447,10 @@ class ModelTrainer:
             score_min = float(np.min(test_scores))
             score_max = float(np.max(test_scores))
             
-            # Calculate percentiles for score distribution
+            # Calculate percentiles for score distribution (including p1 for threshold)
             score_percentiles = {
+                'p1': float(np.percentile(test_scores, 1)),
+                'p5': float(np.percentile(test_scores, 5)),
                 'p25': float(np.percentile(test_scores, 25)),
                 'p50': float(np.percentile(test_scores, 50)),
                 'p75': float(np.percentile(test_scores, 75)),
@@ -553,8 +555,10 @@ class ModelTrainer:
             score_min = float(np.min(test_scores))
             score_max = float(np.max(test_scores))
             
-            # Calculate percentiles for score distribution
+            # Calculate percentiles for score distribution (including p1 for threshold)
             score_percentiles = {
+                'p1': float(np.percentile(test_scores, 1)),
+                'p5': float(np.percentile(test_scores, 5)),
                 'p25': float(np.percentile(test_scores, 25)),
                 'p50': float(np.percentile(test_scores, 50)),
                 'p75': float(np.percentile(test_scores, 75)),
@@ -650,8 +654,10 @@ class ModelTrainer:
             score_min = float(np.min(test_scores))
             score_max = float(np.max(test_scores))
             
-            # Calculate percentiles for score distribution
+            # Calculate percentiles for score distribution (including p1 for threshold)
             score_percentiles = {
+                'p1': float(np.percentile(test_scores, 1)),
+                'p5': float(np.percentile(test_scores, 5)),
                 'p25': float(np.percentile(test_scores, 25)),
                 'p50': float(np.percentile(test_scores, 50)),
                 'p75': float(np.percentile(test_scores, 75)),
@@ -683,14 +689,18 @@ class ModelTrainer:
                 'error': str(e)
             }
     
-    def _save_dual_model_artifacts(self, protocol: str, iso_model, slips_model,
+    def _save_dual_model_artifacts(self, protocol: str, iso_result: Dict, slips_result: Dict,
                                  scaler: StandardScaler, feature_names: List[str],
                                  metrics: Dict[str, Any]) -> Dict[str, Any]:
-        """Save both models, scaler, and metadata to PostgreSQL database"""
+        """Save both models, scaler, and metadata to PostgreSQL database with proper thresholds"""
 
         saved_models = {}
 
         try:
+            # Extract models from results
+            iso_model = iso_result.get('model')
+            slips_model = slips_result.get('model')
+
             # Create comprehensive metadata
             metadata = {
                 'protocol': protocol,
@@ -712,29 +722,87 @@ class ModelTrainer:
                 }
             }
 
-            # Save Isolation Forest model to database
-            if iso_model is not None:
+            # Save Isolation Forest model to database with proper threshold
+            if iso_model is not None and iso_result.get('status') == 'success':
+                iso_metrics = iso_result.get('metrics', {})
+
+                # Calculate proper threshold: For Isolation Forest with contamination=0.01,
+                # use the 1st percentile (most anomalous 1%)
+                # Scores are negative, so lower (more negative) = more anomalous
+                iso_threshold = iso_metrics.get('score_percentiles', {}).get('p1',
+                               iso_metrics.get('score_percentiles', {}).get('p5', -0.4))
+
+                # If p1 not available, calculate from mean and std
+                if 'p1' not in iso_metrics.get('score_percentiles', {}):
+                    score_mean = iso_metrics.get('score_mean', 0)
+                    score_std = iso_metrics.get('score_std', 1)
+                    # For 1% contamination, use ~2.33 std below mean (99th percentile)
+                    iso_threshold = score_mean - (2.33 * score_std)
+
                 iso_id = self.db.save_model(
                     protocol=protocol,
                     model_type='isolation_forest',
                     model_object=iso_model,
-                    metadata={**metadata, 'model_specific': 'isolation_forest'},
-                    version=1
+                    metadata={**metadata, 'model_specific': 'isolation_forest', 'threshold': iso_threshold},
+                    version=1,
+                    training_samples=metrics.get('training_samples'),
+                    test_samples=metrics.get('test_samples'),
+                    features_count=metrics.get('features'),
+                    feature_names=feature_names,
+                    contamination=iso_metrics.get('contamination', self.iso_config['contamination']),
+                    anomaly_rate=iso_metrics.get('anomaly_rate'),
+                    score_mean=iso_metrics.get('score_mean'),
+                    score_std=iso_metrics.get('score_std'),
+                    score_min=iso_metrics.get('score_min'),
+                    score_max=iso_metrics.get('score_max'),
+                    score_percentiles=iso_metrics.get('score_percentiles', {})
                 )
-                saved_models['isolation_forest'] = iso_id
-                logger.info(f"✅ Saved Isolation Forest for {protocol} to database")
 
-            # Save SLIPS One-Class SVM model to database
-            if slips_model is not None:
+                if iso_id is not None:
+                    saved_models['isolation_forest'] = iso_id
+                    logger.info(f"✅ Saved Isolation Forest for {protocol} to DB (ID: {iso_id}, threshold: {iso_threshold:.4f})")
+                else:
+                    logger.error(f"❌ Failed to save Isolation Forest for {protocol} to database")
+            else:
+                logger.warning(f"⚠️ Skipping Isolation Forest save for {protocol} (model not trained successfully)")
+
+            # Save SLIPS One-Class SVM model to database with proper threshold
+            if slips_model is not None and slips_result.get('status') == 'success':
+                slips_metrics = slips_result.get('metrics', {})
+
+                # Calculate proper threshold: For OCSVM with nu=0.01,
+                # use the 1st percentile (lowest 1% of scores are anomalies)
+                # OCSVM scores are typically positive for inliers, negative/low for outliers
+                slips_threshold = slips_metrics.get('score_percentiles', {}).get('p1',
+                                 slips_metrics.get('score_percentiles', {}).get('p5', 0))
+
+                # If p1 not available, calculate from mean and std
+                if 'p1' not in slips_metrics.get('score_percentiles', {}):
+                    score_mean = slips_metrics.get('score_mean', 0)
+                    score_std = slips_metrics.get('score_std', 1)
+                    # For 1% contamination, use ~2.33 std below mean
+                    slips_threshold = score_mean - (2.33 * score_std)
+
                 slips_id = self.db.save_model(
                     protocol=protocol,
                     model_type='slips_ocsvm',
                     model_object=slips_model,
-                    metadata={**metadata, 'model_specific': 'slips_ocsvm'},
-                    version=1
+                    metadata={**metadata, 'model_specific': 'slips_ocsvm', 'threshold': slips_threshold},
+                    version=1,
+                    training_samples=metrics.get('training_samples'),
+                    test_samples=metrics.get('test_samples'),
+                    features_count=metrics.get('features'),
+                    feature_names=feature_names,
+                    contamination=slips_metrics.get('nu', self.slips_config['nu']),
+                    anomaly_rate=slips_metrics.get('anomaly_rate'),
+                    score_mean=slips_metrics.get('score_mean'),
+                    score_std=slips_metrics.get('score_std'),
+                    score_min=slips_metrics.get('score_min'),
+                    score_max=slips_metrics.get('score_max'),
+                    score_percentiles=slips_metrics.get('score_percentiles', {})
                 )
                 saved_models['slips_ocsvm'] = slips_id
-                logger.info(f"✅ Saved SLIPS SVM for {protocol} to database")
+                logger.info(f"✅ Saved SLIPS SVM for {protocol} (threshold: {slips_threshold:.4f})")
 
             # Save scaler to database
             scaler_id = self.db.save_scaler(

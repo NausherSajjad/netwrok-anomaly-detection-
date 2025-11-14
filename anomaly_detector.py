@@ -98,8 +98,23 @@ class AnomalyDetector:
         }
         
     def _load_rules_from_yaml(self) -> list:
-        """Load detection rules from rules.yaml"""
+        """
+        Load detection rules from database (with fallback to rules.yaml file)
+        Synchronized workflow: DB first, then file fallback
+        """
         try:
+            # STEP 1: Try loading from database first
+            try:
+                db_rules = self.db.load_all_rules(enabled_only=True)
+                if db_rules:
+                    logger.info(f"📋 Successfully loaded {len(db_rules)} rules from DATABASE")
+                    return db_rules
+                else:
+                    logger.info("⚠️ No rules found in database, falling back to file")
+            except Exception as db_error:
+                logger.warning(f"⚠️ Could not load rules from database: {db_error}, falling back to file")
+
+            # STEP 2: Fallback to rules.yaml file
             if not os.path.exists(self.rules_path):
                 logger.warning(f"⚠️ Rules file not found: {self.rules_path}, using empty rules")
                 return []
@@ -112,11 +127,11 @@ class AnomalyDetector:
                 return []
 
             rules = rules_data.get('rules', [])
-            logger.info(f"📋 Successfully loaded {len(rules)} rules from {self.rules_path}")
+            logger.info(f"📋 Successfully loaded {len(rules)} rules from FILE (fallback)")
             return rules
 
         except Exception as e:
-            logger.error(f"❌ Error loading rules from {self.rules_path}: {e}")
+            logger.error(f"❌ Error loading rules: {e}")
             return []
 
     def _load_file_positions(self):
@@ -274,12 +289,25 @@ class AnomalyDetector:
                         elif model_type == 'slips_ocsvm':
                             self.slips_ocsvm_models[protocol] = model
 
-                        # Store metadata (merge if exists)
+                        # Store metadata - keep model-specific data (thresholds, scores) separate
                         if protocol not in self.metadata:
-                            self.metadata[protocol] = metadata
-                        else:
-                            # Merge metadata from both models (IF + SLIPS)
-                            self.metadata[protocol].update(metadata)
+                            self.metadata[protocol] = {}
+
+                        # Store model-specific metadata (threshold, score stats) under model_type key
+                        self.metadata[protocol][model_type] = {
+                            'threshold': metadata.get('threshold'),
+                            'score_mean': metadata.get('score_mean'),
+                            'score_std': metadata.get('score_std'),
+                            'score_min': metadata.get('score_min'),
+                            'score_max': metadata.get('score_max'),
+                            'score_percentiles': metadata.get('score_percentiles', {}),
+                            'contamination': metadata.get('contamination')
+                        }
+
+                        # Merge common fields (feature_names, etc.) to root level for backwards compatibility
+                        for key in ['feature_names', 'feature_columns', 'training_samples', 'zeek_field_names']:
+                            if key in metadata and key not in self.metadata[protocol]:
+                                self.metadata[protocol][key] = metadata[key]
 
                         protocols_loaded.add(protocol)
 
@@ -410,12 +438,13 @@ class AnomalyDetector:
             # Determine anomaly type
             anomaly_type = anomaly.get('anomaly_type') or anomaly.get('detection_type', 'ml_detection')
 
-            # Validate IP addresses
-            if source_ip and not self._is_valid_ip(source_ip):
-                logger.warning(f"⚠️ Skipping anomaly - invalid source_ip: '{source_ip}'")
-                return  # Skip this anomaly
-            if dest_ip and not self._is_valid_ip(dest_ip):
-                logger.warning(f"⚠️ Skipping anomaly - invalid dest_ip: '{dest_ip}'")
+            # Validate IP addresses - BOTH must be valid (client needs both for frontend)
+            valid_source_ip = source_ip and self._is_valid_ip(source_ip)
+            valid_dest_ip = dest_ip and self._is_valid_ip(dest_ip)
+
+            # Skip if EITHER IP is missing or invalid (frontend needs both)
+            if not valid_source_ip or not valid_dest_ip:
+                logger.debug(f"⚠️ Skipping anomaly - need both valid IPs (source: '{source_ip}', dest: '{dest_ip}')")
                 return  # Skip this anomaly
 
             # Insert to database
@@ -1047,12 +1076,33 @@ class AnomalyDetector:
             # Apply Isolation Forest
             if protocol in self.isolation_forest_models:
                 iso_scores = self.isolation_forest_models[protocol].score_samples(X_scaled)
-                iso_threshold = self.ml_thresholds['isolation_forest']['anomaly_score_threshold']
+
+                # Get threshold from metadata (calculated during training) or fall back to config
+                protocol_metadata = self.metadata.get(protocol, {})
+
+                # Try to get Isolation Forest-specific metadata if stored separately
+                iso_metadata = protocol_metadata.get('isolation_forest', protocol_metadata)
+                iso_threshold = iso_metadata.get('threshold')
+
+                if iso_threshold is None:
+                    # Try from ml_thresholds config
+                    iso_threshold = self.ml_thresholds.get('isolation_forest', {}).get('anomaly_score_threshold')
+
+                if iso_threshold is None:
+                    # Calculate from score percentiles if available
+                    score_percentiles = iso_metadata.get('score_percentiles', {})
+                    if 'p1' in score_percentiles:
+                        iso_threshold = score_percentiles['p1']
+                    elif 'score_mean' in iso_metadata and 'score_std' in iso_metadata:
+                        # Use 1% contamination threshold (2.33 std below mean)
+                        iso_threshold = iso_metadata['score_mean'] - (2.33 * iso_metadata['score_std'])
+                    else:
+                        iso_threshold = -0.4  # Conservative default
 
                 # DIAGNOSTIC: Log score statistics
                 logger.info(f"🔍 {protocol.upper()} Isolation Forest Scores:")
                 logger.info(f"   Min: {iso_scores.min():.4f}, Max: {iso_scores.max():.4f}, Mean: {iso_scores.mean():.4f}")
-                logger.info(f"   Threshold: {iso_threshold}, Samples below threshold: {(iso_scores < iso_threshold).sum()}/{len(iso_scores)}")
+                logger.info(f"   Threshold: {iso_threshold:.4f}, Samples below threshold: {(iso_scores < iso_threshold).sum()}/{len(iso_scores)}")
 
                 for idx, score in enumerate(iso_scores):
                     if score < iso_threshold:
@@ -1112,12 +1162,33 @@ class AnomalyDetector:
             # Apply SLIPS One-Class SVM
             if protocol in self.slips_ocsvm_models:
                 slips_scores = self.slips_ocsvm_models[protocol].score_samples(X_scaled)
-                slips_threshold = self.ml_thresholds['slips_ocsvm']['anomaly_score_threshold']
+
+                # Get threshold from metadata (calculated during training) or fall back to config
+                protocol_metadata = self.metadata.get(protocol, {})
+
+                # Try to get SLIPS-specific metadata if stored separately
+                slips_metadata = protocol_metadata.get('slips_ocsvm', protocol_metadata)
+                slips_threshold = slips_metadata.get('threshold')
+
+                if slips_threshold is None:
+                    # Try from ml_thresholds config
+                    slips_threshold = self.ml_thresholds.get('slips_ocsvm', {}).get('anomaly_score_threshold')
+
+                if slips_threshold is None:
+                    # Calculate from score percentiles if available
+                    score_percentiles = slips_metadata.get('score_percentiles', {})
+                    if 'p1' in score_percentiles:
+                        slips_threshold = score_percentiles['p1']
+                    elif 'score_mean' in slips_metadata and 'score_std' in slips_metadata:
+                        # Use 1% contamination threshold (2.33 std below mean)
+                        slips_threshold = slips_metadata['score_mean'] - (2.33 * slips_metadata['score_std'])
+                    else:
+                        slips_threshold = 0  # Conservative default for OCSVM
 
                 # DIAGNOSTIC: Log score statistics
                 logger.info(f"🔍 {protocol.upper()} SLIPS OCSVM Scores:")
                 logger.info(f"   Min: {slips_scores.min():.4f}, Max: {slips_scores.max():.4f}, Mean: {slips_scores.mean():.4f}")
-                logger.info(f"   Threshold: {slips_threshold}, Samples below threshold: {(slips_scores < slips_threshold).sum()}/{len(slips_scores)}")
+                logger.info(f"   Threshold: {slips_threshold:.4f}, Samples below threshold: {(slips_scores < slips_threshold).sum()}/{len(slips_scores)}")
 
                 for idx, score in enumerate(slips_scores):
                     if score < slips_threshold:
@@ -1783,13 +1854,14 @@ class AnomalyDetector:
                 source_ip = fields.get('id.orig_h') or fields.get('orig_h')
                 dest_ip = fields.get('id.resp_h') or fields.get('resp_h')
 
-                # Skip if IPs are invalid
-                if source_ip and not self._is_valid_ip(source_ip):
-                    logger.debug(f"Skipping heuristic anomaly - invalid source_ip: {source_ip}")
-                    source_ip = None
-                if dest_ip and not self._is_valid_ip(dest_ip):
-                    logger.debug(f"Skipping heuristic anomaly - invalid dest_ip: {dest_ip}")
-                    dest_ip = None
+                # Validate - BOTH must be valid (client needs both for frontend)
+                valid_source_ip = source_ip and self._is_valid_ip(source_ip)
+                valid_dest_ip = dest_ip and self._is_valid_ip(dest_ip)
+
+                # Skip if EITHER IP is missing or invalid (following client's original approach)
+                if not valid_source_ip or not valid_dest_ip:
+                    logger.debug(f"Skipping heuristic anomaly - need both valid IPs (source: '{source_ip}', dest: '{dest_ip}')")
+                    continue  # Skip this anomaly
 
                 self.db.insert_heuristic_detection(
                     detection_type=anomaly.get('detection_method', 'unknown'),

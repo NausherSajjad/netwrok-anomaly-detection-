@@ -92,15 +92,17 @@ class Database:
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
                     cur.execute(query, params)
 
-                    # Handle SELECT queries
-                    if query.strip().upper().startswith('SELECT'):
+                    # Handle SELECT queries OR queries with RETURNING clause
+                    query_upper = query.strip().upper()
+                    if query_upper.startswith('SELECT') or 'RETURNING' in query_upper:
                         if fetch_one:
                             result = cur.fetchone()
                             return dict(result) if result else None
                         elif fetch_all:
                             return [dict(row) for row in cur.fetchall()]
-                    else:
-                        # Commit for INSERT/UPDATE/DELETE
+
+                    # Commit for INSERT/UPDATE/DELETE (after fetching RETURNING results if any)
+                    if not query_upper.startswith('SELECT'):
                         conn.commit()
                         return None
 
@@ -177,6 +179,39 @@ class Database:
                   score_percentiles: Dict = None) -> Optional[int]:
         """Save trained model to database (archives old models with same protocol/type/version)"""
         try:
+            import numpy as np
+
+            # Helper function to convert numpy types to Python native types
+            def convert_numpy_types(obj):
+                if isinstance(obj, dict):
+                    return {k: convert_numpy_types(v) for k, v in obj.items()}
+                elif isinstance(obj, list):
+                    return [convert_numpy_types(item) for item in obj]
+                elif isinstance(obj, (np.integer, np.int64, np.int32)):
+                    return int(obj)
+                elif isinstance(obj, (np.floating, np.float64, np.float32)):
+                    return float(obj)
+                elif isinstance(obj, np.ndarray):
+                    return obj.tolist()
+                else:
+                    return obj
+
+            # Convert all numpy types to native Python types
+            metadata_clean = convert_numpy_types(metadata) if metadata else {}
+            feature_names_clean = convert_numpy_types(feature_names) if feature_names else []
+            score_percentiles_clean = convert_numpy_types(score_percentiles) if score_percentiles else {}
+
+            # Convert scalar parameters to native Python types
+            contamination_clean = float(contamination) if contamination is not None else None
+            anomaly_rate_clean = float(anomaly_rate) if anomaly_rate is not None else None
+            score_mean_clean = float(score_mean) if score_mean is not None else None
+            score_std_clean = float(score_std) if score_std is not None else None
+            score_min_clean = float(score_min) if score_min is not None else None
+            score_max_clean = float(score_max) if score_max is not None else None
+            training_samples_clean = int(training_samples) if training_samples is not None else None
+            test_samples_clean = int(test_samples) if test_samples is not None else None
+            features_count_clean = int(features_count) if features_count is not None else None
+
             # Serialize model
             model_binary = pickle.dumps(model_object)
 
@@ -197,10 +232,10 @@ class Database:
                          score_percentiles, training_timestamp)
                         VALUES (%s, %s, %s, %s, %s, 'active', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                         RETURNING id
-                    """, (protocol, model_type, psycopg2.Binary(model_binary), Json(metadata or {}),
-                          version, training_samples, test_samples, features_count, Json(feature_names or []),
-                          contamination, anomaly_rate, score_mean, score_std, score_min, score_max,
-                          Json(score_percentiles or {})))
+                    """, (protocol, model_type, psycopg2.Binary(model_binary), Json(metadata_clean),
+                          version, training_samples_clean, test_samples_clean, features_count_clean, Json(feature_names_clean),
+                          contamination_clean, anomaly_rate_clean, score_mean_clean, score_std_clean, score_min_clean, score_max_clean,
+                          Json(score_percentiles_clean)))
 
                     model_id = cur.fetchone()[0]
                     conn.commit()
@@ -219,7 +254,8 @@ class Database:
                 with conn.cursor() as cur:
                     cur.execute("""
                         SELECT model_binary, metadata, training_samples,
-                               features_count, feature_names
+                               features_count, feature_names, contamination,
+                               score_mean, score_std, score_min, score_max, score_percentiles
                         FROM trained_models
                         WHERE protocol = %s AND model_type = %s AND status = 'active'
                         ORDER BY created_at DESC
@@ -233,12 +269,32 @@ class Database:
                         training_samples = result[2]
                         features_count = result[3]
                         feature_names = result[4] or []
+                        contamination = result[5]
+                        score_mean = result[6]
+                        score_std = result[7]
+                        score_min = result[8]
+                        score_max = result[9]
+                        score_percentiles = result[10] or {}
 
-                        # Enhance metadata with feature information
+                        # Enhance metadata with feature information and score statistics
                         if feature_names and 'feature_columns' not in metadata:
                             metadata['feature_columns'] = feature_names
                         if training_samples and 'training_samples' not in metadata:
                             metadata['training_samples'] = training_samples
+
+                        # Add score statistics to metadata for threshold calculations
+                        if contamination is not None:
+                            metadata['contamination'] = float(contamination)
+                        if score_mean is not None:
+                            metadata['score_mean'] = float(score_mean)
+                        if score_std is not None:
+                            metadata['score_std'] = float(score_std)
+                        if score_min is not None:
+                            metadata['score_min'] = float(score_min)
+                        if score_max is not None:
+                            metadata['score_max'] = float(score_max)
+                        if score_percentiles:
+                            metadata['score_percentiles'] = score_percentiles
 
                         logger.info(f"✅ Loaded {model_type} model for {protocol}")
                         return {
@@ -400,15 +456,22 @@ class Database:
             return None
 
     def mark_false_positive(self, anomaly_id: str, reason: str, marked_by: str = None) -> bool:
-        """Mark anomaly as false positive"""
+        """Mark anomaly as false positive
+
+        Args:
+            anomaly_id: UUID of anomaly to mark
+            reason: Reason for marking as false positive
+            marked_by: Username who marked it (after migration: VARCHAR column)
+        """
         try:
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
+                    # Store username in marked_by column for audit trail
                     cur.execute("""
                         UPDATE anomalies
                         SET is_false_positive = TRUE,
                             false_positive_reason = %s,
-                            marked_by = %s::uuid,
+                            marked_by = %s,
                             marked_at = CURRENT_TIMESTAMP
                         WHERE id = %s::uuid
                     """, (reason, marked_by, anomaly_id))
@@ -551,11 +614,23 @@ class Database:
                   description: str = None) -> Optional[int]:
         """Save detection rule to database"""
         try:
+            # Convert actions dict to action string (database has singular "action" column)
+            # If actions is a dict, extract the primary action or convert to string
+            if isinstance(actions, dict):
+                # Try to get the first action key or convert entire dict to string
+                action = actions.get('action', actions.get('type', 'alert'))
+                if not isinstance(action, str):
+                    action = 'alert'  # Default fallback
+            elif isinstance(actions, str):
+                action = actions
+            else:
+                action = 'alert'  # Default
+
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("""
                         INSERT INTO detection_rules
-                        (rule_id, rule_name, protocol, rule_type, conditions, actions,
+                        (rule_id, rule_name, protocol, rule_type, conditions, action,
                          severity, enabled, description)
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (rule_id) DO UPDATE SET
@@ -563,14 +638,14 @@ class Database:
                             protocol = EXCLUDED.protocol,
                             rule_type = EXCLUDED.rule_type,
                             conditions = EXCLUDED.conditions,
-                            actions = EXCLUDED.actions,
+                            action = EXCLUDED.action,
                             severity = EXCLUDED.severity,
                             enabled = EXCLUDED.enabled,
                             description = EXCLUDED.description,
                             updated_at = CURRENT_TIMESTAMP
                         RETURNING id
                     """, (rule_id, rule_name, protocol, rule_type,
-                          Json(conditions), Json(actions), severity, enabled, description))
+                          Json(conditions), action, severity, enabled, description))
 
                     rule_db_id = cur.fetchone()[0]
                     conn.commit()
@@ -586,7 +661,7 @@ class Database:
             if protocol:
                 if enabled_only:
                     query = """
-                        SELECT rule_id, rule_name, protocol, rule_type, conditions, actions,
+                        SELECT rule_id, rule_name, protocol, rule_type, conditions, action,
                                severity, enabled, description
                         FROM detection_rules
                         WHERE protocol = %s AND enabled = TRUE
@@ -595,7 +670,7 @@ class Database:
                     results = self.execute_query(query, (protocol,), fetch_all=True)
                 else:
                     query = """
-                        SELECT rule_id, rule_name, protocol, rule_type, conditions, actions,
+                        SELECT rule_id, rule_name, protocol, rule_type, conditions, action,
                                severity, enabled, description
                         FROM detection_rules
                         WHERE protocol = %s
@@ -605,7 +680,7 @@ class Database:
             else:
                 if enabled_only:
                     query = """
-                        SELECT rule_id, rule_name, protocol, rule_type, conditions, actions,
+                        SELECT rule_id, rule_name, protocol, rule_type, conditions, action,
                                severity, enabled, description
                         FROM detection_rules
                         WHERE enabled = TRUE
@@ -614,7 +689,7 @@ class Database:
                     results = self.execute_query(query, fetch_all=True)
                 else:
                     query = """
-                        SELECT rule_id, rule_name, protocol, rule_type, conditions, actions,
+                        SELECT rule_id, rule_name, protocol, rule_type, conditions, action,
                                severity, enabled, description
                         FROM detection_rules
                         ORDER BY protocol, rule_name

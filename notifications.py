@@ -217,7 +217,7 @@ class WebhookHandler:
                 "if_score": anomaly.get('if_score', None),
                 "slips_score": anomaly.get('slips_score', None),
                 "explanation": anomaly.get('explanation', None),
-                "detected_at": anomaly.get('detected_at', anomaly.get('timestamp', '')),
+                "timestamp": anomaly.get('timestamp', anomaly.get('timestamp', '')),
                 "is_whitelisted": anomaly.get('is_whitelisted', False)
             }
         }
@@ -429,7 +429,7 @@ if __name__ == "__main__":
         "source_port": 54321,
         "dest_port": 443,
         "explanation": "Connection duration exceeds threshold",
-        "detected_at": datetime.utcnow().isoformat()
+        "timestamp": datetime.utcnow().isoformat()
     }
 
     # Send notification

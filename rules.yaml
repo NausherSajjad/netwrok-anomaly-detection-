@@ -181,7 +181,7 @@ rules:
     severity: medium
     whitelist_scope: pair_proto
 
-  # (DGA heuristik – optional, falls du Entropie/Label-Längen nutzen willst)
+  # DGA (Domain Generation Algorithm) detection
   - id: dga_like_queries
     enabled: false
     type: row
@@ -293,9 +293,9 @@ rules:
     severity: low
     whitelist_scope: pair_proto
 
-  # -------- notice/weird (nur falls du diese Logs einliest) --------
+  # -------- notice/weird (Zeek alerts) --------
   - id: zeek_self_signed
-    enabled: false
+    enabled: true
     type: row
     protocols: ["notice"]
     severity: low
@@ -304,7 +304,7 @@ rules:
       - {col: note, op: "contains", value: "SSL::SelfSigned"}
 
   - id: zeek_invalid_cert
-    enabled: false
+    enabled: true
     type: row
     protocols: ["notice"]
     severity: medium
@@ -313,10 +313,19 @@ rules:
       - {col: note, op: "contains", value: "SSL::Invalid_Server_Cert"}
 
   - id: zeek_scans
-    enabled: false
+    enabled: true
     type: row
     protocols: ["notice","weird"]
     severity: medium
     whitelist_scope: pair_proto
     where:
       - {col: note, op: "regex", value: "Scan|Address_Scan|Port_Scan|Scan::"}
+
+  - id: zeek_password_guessing
+    enabled: true
+    type: row
+    protocols: ["notice"]
+    severity: high
+    whitelist_scope: pair_proto
+    where:
+      - {col: note, op: "contains", value: "Password_Guessing"}

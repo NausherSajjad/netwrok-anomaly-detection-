@@ -1,0 +1,1035 @@
+{
+  "info": {
+    "name": "NDR System API - Complete Collection",
+    "description": "Complete API collection for NDR System with all endpoints",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://localhost:8000",
+      "type": "string"
+    },
+    {
+      "key": "access_token",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Authentication",
+      "item": [
+        {
+          "name": "Login (Get Token)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    var jsonData = pm.response.json();",
+                  "    pm.collectionVariables.set(\"access_token\", jsonData.access_token);",
+                  "    pm.environment.set(\"access_token\", jsonData.access_token);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"username\": \"admin\",\n    \"password\": \"admin123\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/login/json",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "auth", "login", "json"]
+            }
+          }
+        },
+        {
+          "name": "Register New User",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"username\": \"testuser\",\n    \"email\": \"test@example.com\",\n    \"password\": \"password123\",\n    \"role\": \"analyst\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/register",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "auth", "register"]
+            }
+          }
+        },
+        {
+          "name": "Get Current User",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/me",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "auth", "me"]
+            }
+          }
+        },
+        {
+          "name": "Get User Permissions",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/permissions",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "auth", "permissions"]
+            }
+          }
+        },
+        {
+          "name": "Health Check",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/health",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "health"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Dashboard Statistics",
+      "item": [
+        {
+          "name": "Overview Stats",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/statistics/overview?time_range=24h",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "statistics", "overview"],
+              "query": [
+                {
+                  "key": "time_range",
+                  "value": "24h"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Ports Used",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/statistics/ports?limit=20",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "statistics", "ports"],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Protocols Active",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/statistics/protocols",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "statistics", "protocols"]
+            }
+          }
+        },
+        {
+          "name": "Active Hosts",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/statistics/active-hosts?time_range=24h",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "statistics", "active-hosts"],
+              "query": [
+                {
+                  "key": "time_range",
+                  "value": "24h"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Timeline Data",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/statistics/timeline?time_range=7d&interval=1h",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "statistics", "timeline"],
+              "query": [
+                {
+                  "key": "time_range",
+                  "value": "7d"
+                },
+                {
+                  "key": "interval",
+                  "value": "1h"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Anomalies",
+      "item": [
+        {
+          "name": "List Anomalies (All)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/anomalies?page=1&page_size=50&time_range=24h",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "anomalies"],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1"
+                },
+                {
+                  "key": "page_size",
+                  "value": "50"
+                },
+                {
+                  "key": "time_range",
+                  "value": "24h"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "List Anomalies (Critical Only)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/anomalies?severity=critical&page_size=20",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "anomalies"],
+              "query": [
+                {
+                  "key": "severity",
+                  "value": "critical"
+                },
+                {
+                  "key": "page_size",
+                  "value": "20"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "List Anomalies (By Protocol)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/anomalies?protocol=conn&page_size=20",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "anomalies"],
+              "query": [
+                {
+                  "key": "protocol",
+                  "value": "conn"
+                },
+                {
+                  "key": "page_size",
+                  "value": "20"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Anomaly Details",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/anomalies/ANOMALY_ID_HERE",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "anomalies", "ANOMALY_ID_HERE"]
+            },
+            "description": "Replace ANOMALY_ID_HERE with actual anomaly ID from list"
+          }
+        },
+        {
+          "name": "Mark False Positive",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"reason\": \"Known internal service\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/anomalies/ANOMALY_ID_HERE/mark-false-positive",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "anomalies", "ANOMALY_ID_HERE", "mark-false-positive"]
+            },
+            "description": "Replace ANOMALY_ID_HERE with actual UUID (NO curly braces). Example: b02b9c67-aadd-42a8-8822-a86e6c853dda"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Analyzers",
+      "item": [
+        {
+          "name": "Analyzers Overview",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/analyzers/overview",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "analyzers", "overview"]
+            }
+          }
+        },
+        {
+          "name": "List Protocols",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/analyzers/protocols",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "analyzers", "protocols"]
+            }
+          }
+        },
+        {
+          "name": "Protocol Details (conn)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/analyzers/protocols/conn",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "analyzers", "protocols", "conn"]
+            }
+          }
+        },
+        {
+          "name": "List All Models",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/analyzers/models",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "analyzers", "models"]
+            }
+          }
+        },
+        {
+          "name": "Training History",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/analyzers/training-history?days=30",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "analyzers", "training-history"],
+              "query": [
+                {
+                  "key": "days",
+                  "value": "30"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Detection History",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/analyzers/detection-history?days=7",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "analyzers", "detection-history"],
+              "query": [
+                {
+                  "key": "days",
+                  "value": "7"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Health Check",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/analyzers/health",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "analyzers", "health"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Settings",
+      "item": [
+        {
+          "name": "Get All Thresholds",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/thresholds",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "thresholds"]
+            }
+          }
+        },
+        {
+          "name": "Create/Update Threshold",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"threshold_key\": \"isolation_forest_threshold\",\n    \"threshold_value\": -0.6,\n    \"description\": \"Updated IF threshold\",\n    \"protocol\": \"conn\",\n    \"category\": \"ml\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/thresholds",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "thresholds"]
+            }
+          }
+        },
+        {
+          "name": "Get Whitelist",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/whitelist",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "whitelist"]
+            }
+          }
+        },
+        {
+          "name": "Add Whitelist Entry",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"entry_type\": \"ip\",\n    \"value\": \"192.168.1.100\",\n    \"protocol\": null,\n    \"reason\": \"Internal database server\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/whitelist",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "whitelist"]
+            }
+          }
+        },
+        {
+          "name": "Get Exclusion Rules",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/exclusions",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "exclusions"]
+            }
+          }
+        },
+        {
+          "name": "Add Exclusion Rule",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"rule_name\": \"Exclude internal traffic\",\n    \"source_cidr\": \"192.168.1.0/24\",\n    \"dest_cidr\": \"192.168.1.0/24\",\n    \"protocol\": null,\n    \"enabled\": true,\n    \"reason\": \"Internal network traffic\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/exclusions",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "exclusions"]
+            }
+          }
+        },
+        {
+          "name": "Export All Settings",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/export",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "export"]
+            }
+          }
+        },
+        {
+          "name": "Get All Detection Rules",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/detection-rules?enabled_only=true",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "detection-rules"],
+              "query": [
+                {
+                  "key": "enabled_only",
+                  "value": "true",
+                  "description": "Only show enabled rules"
+                },
+                {
+                  "key": "protocol",
+                  "value": "conn",
+                  "description": "Filter by protocol (optional)",
+                  "disabled": true
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Detection Rule by ID",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/detection-rules/RULE_ID_HERE",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "detection-rules", "RULE_ID_HERE"]
+            },
+            "description": "Replace RULE_ID_HERE with actual rule ID"
+          }
+        },
+        {
+          "name": "Create Detection Rule",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"rule_id\": \"custom_high_data_transfer\",\n    \"rule_name\": \"High Data Transfer Detection\",\n    \"protocol\": \"conn\",\n    \"rule_type\": \"threshold\",\n    \"conditions\": {\n        \"orig_bytes\": {\n            \"operator\": \">\",\n            \"value\": 100000000\n        }\n    },\n    \"action\": \"alert\",\n    \"severity\": \"high\",\n    \"enabled\": true,\n    \"description\": \"Detects connections with unusually high data transfer volumes\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/detection-rules",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "detection-rules"]
+            }
+          }
+        },
+        {
+          "name": "Update Detection Rule",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"rule_id\": \"custom_high_data_transfer\",\n    \"rule_name\": \"High Data Transfer Detection (Updated)\",\n    \"protocol\": \"conn\",\n    \"rule_type\": \"threshold\",\n    \"conditions\": {\n        \"orig_bytes\": {\n            \"operator\": \">\",\n            \"value\": 200000000\n        }\n    },\n    \"action\": \"alert\",\n    \"severity\": \"critical\",\n    \"enabled\": true,\n    \"description\": \"Updated threshold for high data transfer detection\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/detection-rules/custom_high_data_transfer",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "detection-rules", "custom_high_data_transfer"]
+            },
+            "description": "Update existing rule. Replace custom_high_data_transfer with actual rule ID"
+          }
+        },
+        {
+          "name": "Delete Detection Rule",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/settings/detection-rules/RULE_ID_HERE",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "settings", "detection-rules", "RULE_ID_HERE"]
+            },
+            "description": "Permanently delete a detection rule. Replace RULE_ID_HERE with actual rule ID"
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. Retraining",
+      "item": [
+        {
+          "name": "Start Manual Retraining",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"protocols\": [\"conn\", \"dns\"],\n    \"data_path\": \"/home/ubuntu/NSA\",\n    \"auto_discover\": true\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/retrain/start",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "retrain", "start"]
+            }
+          }
+        },
+        {
+          "name": "Get Retraining Job Status",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/retrain/status/JOB_ID_HERE",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "retrain", "status", "JOB_ID_HERE"]
+            }
+          }
+        },
+        {
+          "name": "List All Training Jobs",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/retrain/jobs",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "retrain", "jobs"]
+            }
+          }
+        },
+        {
+          "name": "Quick Retrain Single Protocol",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"data_path\": \"/home/ubuntu/NSA\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/retrain/quick/conn",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "retrain", "quick", "conn"]
+            }
+          }
+        },
+        {
+          "name": "Get Retraining Schedules",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/retrain/schedules",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "retrain", "schedules"]
+            }
+          }
+        },
+        {
+          "name": "Create Retraining Schedule",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"schedule_name\": \"Daily 2AM Retrain\",\n    \"enabled\": true,\n    \"frequency\": \"daily\",\n    \"time_of_day\": \"02:00\",\n    \"protocols\": null,\n    \"data_path\": \"/home/ubuntu/NSA\",\n    \"auto_discover\": true\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/retrain/schedules",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "retrain", "schedules"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. Integrations",
+      "item": [
+        {
+          "name": "Webhook - List Configs",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/integrations/webhook",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "integrations", "webhook"]
+            }
+          }
+        },
+        {
+          "name": "Webhook - Create Config",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"webhook_name\": \"Slack Alerts\",\n    \"webhook_url\": \"https://hooks.slack.com/services/YOUR/WEBHOOK/URL\",\n    \"enabled\": true,\n    \"http_method\": \"POST\",\n    \"auth_type\": \"none\",\n    \"severity_filter\": [\"critical\", \"high\"],\n    \"retry_count\": 3,\n    \"retry_delay_seconds\": 60,\n    \"timeout_seconds\": 30\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/integrations/webhook",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "integrations", "webhook"]
+            }
+          }
+        },
+        {
+          "name": "Webhook - Test",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/integrations/webhook/WEBHOOK_ID/test",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "integrations", "webhook", "WEBHOOK_ID", "test"]
+            }
+          }
+        },
+        {
+          "name": "Syslog - List Configs",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/integrations/syslog",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "integrations", "syslog"]
+            }
+          }
+        },
+        {
+          "name": "Syslog - Create Config",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"config_name\": \"Splunk SIEM\",\n    \"enabled\": true,\n    \"host\": \"splunk.example.com\",\n    \"port\": 514,\n    \"protocol\": \"TCP\",\n    \"facility\": 16,\n    \"format\": \"CEF\",\n    \"severity_filter\": [\"critical\", \"high\"]\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/v1/integrations/syslog",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "integrations", "syslog"]
+            }
+          }
+        },
+        {
+          "name": "Integration Statistics",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/integrations/statistics",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "integrations", "statistics"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -44,7 +44,7 @@ async def login(form_data: OAuth2PasswordRequestForm = Depends()):
         token_type="bearer",
         expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         user=User(
-            user_id=user.user_id,
+            id=user.id,
             username=user.username,
             email=user.email,
             role=user.role,
@@ -77,7 +77,7 @@ async def login_json(login_data: LoginRequest):
         token_type="bearer",
         expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         user=User(
-            user_id=user.user_id,
+            id=user.id,
             username=user.username,
             email=user.email,
             role=user.role,
@@ -153,55 +153,197 @@ async def logout(current_user: User = Depends(get_current_active_user)):
     return {"message": "Logged out successfully", "username": current_user.username}
 
 
-# OAuth2 endpoints (placeholders for future implementation)
+# OAuth2 endpoints (FULLY IMPLEMENTED)
 @auth_router.get("/oauth/{provider}/authorize")
 async def oauth_authorize(provider: str):
     """
     OAuth2 authorization endpoint
     Redirect to provider's authorization URL
+
+    Supported providers: google, github, microsoft
     """
-    # TODO: Implement OAuth2 authorization flow
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail=f"OAuth2 for {provider} not yet implemented"
-    )
+    try:
+        from oauth2_integration import get_authorization_url
+        from fastapi.responses import RedirectResponse
+
+        authorization_url, state = get_authorization_url(provider)
+
+        # Redirect to provider's authorization page
+        return RedirectResponse(url=authorization_url)
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"OAuth2 authorization error: {str(e)}"
+        )
 
 
 @auth_router.get("/oauth/{provider}/callback")
-async def oauth_callback(provider: str, code: str):
+async def oauth_callback(provider: str, code: str, state: str):
     """
     OAuth2 callback endpoint
-    Exchange authorization code for access token
+    Exchange authorization code for access token and create user session
+
+    Query Parameters:
+    - code: Authorization code from provider
+    - state: State parameter for CSRF protection
     """
-    # TODO: Implement OAuth2 callback flow
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail=f"OAuth2 callback for {provider} not yet implemented"
-    )
+    try:
+        from oauth2_integration import oauth_login
+
+        # Complete OAuth2 authentication
+        result = await oauth_login(provider, code, state)
+
+        if not result.get("success"):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="OAuth2 authentication failed"
+            )
+
+        return {
+            "access_token": result["access_token"],
+            "token_type": "bearer",
+            "user": result["user"]
+        }
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"OAuth2 callback error: {str(e)}"
+        )
 
 
-# SAML endpoints (placeholders for future implementation)
+# SAML endpoints (FULLY IMPLEMENTED)
 @auth_router.get("/saml/login")
-async def saml_login():
+async def saml_sso_login(relay_state: str = None):
     """
     SAML SSO login
-    Redirect to SAML IdP
+    Redirect to SAML IdP for authentication
+
+    Query Parameters:
+    - relay_state: Optional return URL after authentication
     """
-    # TODO: Implement SAML SSO login
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="SAML SSO not yet implemented"
-    )
+    try:
+        from saml_integration import get_saml_sso_url
+        from fastapi.responses import RedirectResponse
+        from fastapi import Request
+
+        # Get SAML SSO URL
+        sso_url = get_saml_sso_url(relay_state=relay_state, http_host="localhost:8000")
+
+        # Redirect to IdP
+        return RedirectResponse(url=sso_url)
+
+    except ImportError:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="SAML not available. Install python3-saml: pip install python3-saml"
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"SAML SSO error: {str(e)}"
+        )
 
 
 @auth_router.post("/saml/acs")
-async def saml_assertion_consumer_service():
+async def saml_assertion_consumer_service(SAMLResponse: str, RelayState: str = None):
     """
     SAML Assertion Consumer Service
-    Handle SAML response from IdP
+    Handle SAML response from IdP and create user session
+
+    Form Parameters:
+    - SAMLResponse: Base64-encoded SAML response from IdP
+    - RelayState: Optional relay state parameter
     """
-    # TODO: Implement SAML ACS
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="SAML ACS not yet implemented"
-    )
+    try:
+        from saml_integration import saml_login
+
+        # Complete SAML authentication
+        result = await saml_login(
+            saml_response=SAMLResponse,
+            http_host="localhost:8000",
+            relay_state=RelayState
+        )
+
+        if not result.get("success"):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="SAML authentication failed"
+            )
+
+        return {
+            "access_token": result["access_token"],
+            "token_type": "bearer",
+            "user": result["user"],
+            "relay_state": result.get("relay_state")
+        }
+
+    except ImportError:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="SAML not available. Install python3-saml: pip install python3-saml"
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"SAML ACS error: {str(e)}"
+        )
+
+
+@auth_router.get("/saml/metadata")
+async def saml_metadata():
+    """
+    SAML Service Provider Metadata
+    Returns SP metadata XML for IdP configuration
+    """
+    try:
+        from saml_integration import get_saml_client
+
+        client = get_saml_client()
+        request_data = client.prepare_request_data(
+            http_host="localhost:8000",
+            script_name="/api/v1/auth",
+            get_data={},
+            post_data={}
+        )
+
+        settings = client.get_saml_settings(request_data)
+
+        from onelogin.saml2.settings import OneLogin_Saml2_Settings
+        saml_settings = OneLogin_Saml2_Settings(settings)
+        metadata = saml_settings.get_sp_metadata()
+
+        from fastapi.responses import Response
+        return Response(content=metadata, media_type="application/xml")
+
+    except ImportError:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="SAML not available. Install python3-saml: pip install python3-saml"
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"SAML metadata error: {str(e)}"
+        )

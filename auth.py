@@ -39,7 +39,7 @@ db = get_db()
 # ============================================================================
 
 class User(BaseModel):
-    user_id: str
+    id: str
     username: str
     email: str
     role: str
@@ -171,13 +171,16 @@ def get_user(username: str) -> Optional[UserInDB]:
     """Get user from database"""
     try:
         result = db.execute_query("""
-            SELECT user_id, username, email, role, hashed_password, is_active
+            SELECT id, username, email, role, password_hash as hashed_password, is_active
             FROM users
             WHERE username = %s
         """, (username,), fetch_one=True)
 
         if result:
-            return UserInDB(**result)
+            # Convert UUID to string for Pydantic model
+            user_data = dict(result)
+            user_data['id'] = str(user_data['id'])
+            return UserInDB(**user_data)
         return None
     except Exception as e:
         logger.error(f"Error getting user: {e}")
@@ -187,20 +190,39 @@ def get_user(username: str) -> Optional[UserInDB]:
 def create_user(username: str, email: str, password: str, role: str = "analyst") -> Optional[User]:
     """Create a new user"""
     try:
+        # Truncate password to 72 bytes for bcrypt
+        if len(password.encode('utf-8')) > 72:
+            password = password.encode('utf-8')[:72].decode('utf-8', errors='ignore')
+
         hashed_password = get_password_hash(password)
 
         result = db.execute_query("""
-            INSERT INTO users (username, email, hashed_password, role, is_active, created_at)
+            INSERT INTO users (username, email, password_hash, role, is_active, created_at)
             VALUES (%s, %s, %s, %s, TRUE, CURRENT_TIMESTAMP)
-            RETURNING user_id, username, email, role, is_active
+            RETURNING id, username, email, role, is_active
         """, (username, email, hashed_password, role), fetch_one=True)
 
         if result:
-            logger.info(f"✅ User created: {username} (role: {role})")
-            return User(**result)
-        return None
+            logger.info(f"✅ User created in DB: {username} (role: {role})")
+            logger.info(f"Raw result from DB: {result}")
+            logger.info(f"Result type: {type(result)}")
+
+            # Convert UUID to string for Pydantic model
+            user_data = dict(result)
+            logger.info(f"Converted to dict: {user_data}")
+            user_data['id'] = str(user_data['id'])
+            logger.info(f"After UUID conversion: {user_data}")
+
+            user_obj = User(**user_data)
+            logger.info(f"User object created successfully: {user_obj}")
+            return user_obj
+        else:
+            logger.error("No result returned from INSERT query")
+            return None
     except Exception as e:
-        logger.error(f"Error creating user: {e}")
+        logger.error(f"❌ Error creating user: {e}")
+        import traceback
+        logger.error(f"Full traceback: {traceback.format_exc()}")
         return None
 
 
@@ -241,7 +263,7 @@ async def get_current_user(
         raise credentials_exception
 
     return User(
-        user_id=user.user_id,
+        id=user.id,
         username=user.username,
         email=user.email,
         role=user.role,
@@ -256,7 +278,7 @@ async def get_current_active_user(current_user: User = Depends(get_current_user)
     return current_user
 
 
-async def require_role(required_role: str):
+def require_role(required_role: str):
     """Dependency to require specific role"""
     async def role_checker(current_user: User = Depends(get_current_active_user)):
         if current_user.role != required_role and current_user.role != "admin":
@@ -268,7 +290,7 @@ async def require_role(required_role: str):
     return role_checker
 
 
-async def require_permission(permission: str):
+def require_permission(permission: str):
     """Dependency to require specific permission"""
     async def permission_checker(current_user: User = Depends(get_current_active_user)):
         permissions = RolePermissions.get_permissions(current_user.role)
