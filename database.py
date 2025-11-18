@@ -212,8 +212,17 @@ class Database:
             test_samples_clean = int(test_samples) if test_samples is not None else None
             features_count_clean = int(features_count) if features_count is not None else None
 
-            # Serialize model
-            model_binary = pickle.dumps(model_object)
+            # Serialize model with highest protocol for compression
+            import gc
+            logger.info(f"📦 Serializing {model_type} model for {protocol}...")
+            model_binary = pickle.dumps(model_object, protocol=pickle.HIGHEST_PROTOCOL)
+            model_size_mb = len(model_binary) / (1024 * 1024)
+            logger.info(f"💾 Serialized {model_type} for {protocol}: {model_size_mb:.2f} MB")
+
+            # CRITICAL: Delete model_object immediately to free memory
+            del model_object
+            gc.collect()
+            logger.debug(f"🧹 Freed model object memory for {protocol}/{model_type}")
 
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
@@ -240,8 +249,11 @@ class Database:
                     model_id = cur.fetchone()[0]
                     conn.commit()
 
-                    logger.info(f"✅ Saved {model_type} model for {protocol} (ID: {model_id})")
-                    return model_id
+            # CRITICAL: Delete model_binary immediately after commit to free memory
+            del model_binary
+            gc.collect()
+            logger.info(f"✅ Saved {model_type} model for {protocol} (ID: {model_id}) and freed memory")
+            return model_id
 
         except Exception as e:
             logger.error(f"❌ Failed to save model {protocol}/{model_type}: {e}")
@@ -338,7 +350,12 @@ class Database:
     def save_scaler(self, protocol: str, scaler_object: Any, version: int = 1) -> Optional[int]:
         """Save scaler to database"""
         try:
-            scaler_binary = pickle.dumps(scaler_object)
+            import gc
+            scaler_binary = pickle.dumps(scaler_object, protocol=pickle.HIGHEST_PROTOCOL)
+
+            # Delete scaler object immediately to free memory
+            del scaler_object
+            gc.collect()
 
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
@@ -356,8 +373,12 @@ class Database:
                     scaler_id = cur.fetchone()[0]
                     conn.commit()
 
-                    logger.info(f"✅ Saved scaler for {protocol} (ID: {scaler_id})")
-                    return scaler_id
+            # Delete scaler_binary after commit
+            del scaler_binary
+            gc.collect()
+
+            logger.info(f"✅ Saved scaler for {protocol} (ID: {scaler_id}) and freed memory")
+            return scaler_id
 
         except Exception as e:
             logger.error(f"❌ Failed to save scaler for {protocol}: {e}")

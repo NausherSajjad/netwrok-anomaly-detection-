@@ -32,6 +32,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+
+def log_memory_usage(note: str = ""):
+    """Log current memory usage (like client's integrated_ml_pipeline_in_memory.py)"""
+    try:
+        import psutil
+        mem = psutil.virtual_memory()
+        used_gb = (mem.total - mem.available) / (1024**3)
+        total_gb = mem.total / (1024**3)
+        percent = mem.percent
+        logger.info(f"🧠 Memory: {used_gb:.2f}/{total_gb:.2f} GB ({percent:.1f}%) {note}")
+    except Exception as e:
+        logger.debug(f"Could not log memory: {e}")
+
+
 class ModelTrainer:
     """
     Trains both Isolation Forest and SLIPS models using proven patterns from NSA systems
@@ -151,20 +165,23 @@ class ModelTrainer:
         # Train each protocol using dual-model approach
         for protocol in tqdm(protocols_to_train, desc="Training dual models"):
             logger.info(f"🎯 Training {protocol.upper()} protocol (Isolation Forest + SLIPS)...")
-            
+
+            # Log memory before training (like client's code)
+            log_memory_usage(f"Before training {protocol.upper()}")
+
             # Special logging for conn protocol
             if protocol == 'conn':
                 logger.info(f"🔍 CONN PROTOCOL TRAINING STARTED")
                 logger.info(f"   📂 Files to process: {len(protocol_files[protocol])}")
                 logger.info(f"   📊 Expected data volume: Very high (conn.log typically has millions of records)")
                 logger.info(f"   ⚠️  Note: conn.log has the most false positives, will use enhanced detection rules")
-            
+
             try:
                 # Train both models for this protocol
                 result = self._train_dual_models(protocol, protocol_files[protocol])
-                
+
                 results['protocol_results'][protocol] = result
-                
+
                 if result['status'] == 'success':
                     results['training_session']['protocols_trained'] += 1
                     results['training_session']['total_samples_processed'] += result.get('total_samples', 0)
@@ -187,7 +204,7 @@ class ModelTrainer:
                     results['summary']['failed_protocols'].append(protocol)
                     results['training_session']['protocols_failed'] += 1
                     logger.warning(f"  ❌ {protocol.upper()} training failed: {result.get('error', 'Unknown error')}")
-                    
+
             except Exception as e:
                 logger.error(f"  ❌ {protocol.upper()} training failed with exception: {e}")
                 results['protocol_results'][protocol] = {
@@ -197,6 +214,11 @@ class ModelTrainer:
                 }
                 results['summary']['failed_protocols'].append(protocol)
                 results['training_session']['protocols_failed'] += 1
+            finally:
+                # CRITICAL: Force garbage collection after each protocol (like client's code)
+                import gc
+                gc.collect()
+                log_memory_usage(f"After training {protocol.upper()} and cleanup")
         
         # Calculate total training time
         end_time = datetime.now()
@@ -362,8 +384,9 @@ class ModelTrainer:
                 for model_type, model_id in save_result.items():
                     if model_type != 'error' and model_id:
                         logger.info(f"     📄 {model_type}: {model_id}")
-            
-            return {
+
+            # Store result info before deleting training data
+            result_info = {
                 'status': 'success',
                 'protocol': protocol,
                 'models': model_results,
@@ -374,7 +397,19 @@ class ModelTrainer:
                 'model_paths': save_result,
                 'timestamp': datetime.now().isoformat()
             }
-            
+
+            # CRITICAL: Delete training data immediately to free memory (like client's code)
+            logger.info(f"  🧹 Freeing training data memory for {protocol}...")
+            try:
+                del X, X_train, X_test, X_train_scaled, X_test_scaled, y_train, y_test
+            except:
+                pass
+            import gc
+            gc.collect()
+            logger.info(f"  ✅ Training data memory freed for {protocol}")
+
+            return result_info
+
         except Exception as e:
             logger.error(f"  ❌ Error training {protocol}: {e}")
             return {
@@ -763,6 +798,12 @@ class ModelTrainer:
                     logger.info(f"✅ Saved Isolation Forest for {protocol} to DB (ID: {iso_id}, threshold: {iso_threshold:.4f})")
                 else:
                     logger.error(f"❌ Failed to save Isolation Forest for {protocol} to database")
+
+                # CRITICAL: Delete iso_model immediately after saving to free memory
+                del iso_model
+                import gc
+                gc.collect()
+                logger.info(f"🧹 Freed Isolation Forest memory for {protocol}")
             else:
                 logger.warning(f"⚠️ Skipping Isolation Forest save for {protocol} (model not trained successfully)")
 
@@ -804,6 +845,12 @@ class ModelTrainer:
                 saved_models['slips_ocsvm'] = slips_id
                 logger.info(f"✅ Saved SLIPS SVM for {protocol} (threshold: {slips_threshold:.4f})")
 
+                # CRITICAL: Delete slips_model immediately after saving to free memory
+                del slips_model
+                import gc
+                gc.collect()
+                logger.info(f"🧹 Freed SLIPS SVM memory for {protocol}")
+
             # Save scaler to database
             scaler_id = self.db.save_scaler(
                 protocol=protocol,
@@ -812,6 +859,16 @@ class ModelTrainer:
             )
             saved_models['scaler'] = scaler_id
             logger.info(f"✅ Saved scaler for {protocol} to database")
+
+            # CRITICAL: Delete scaler after saving to free memory
+            # Note: scaler is already deleted inside db.save_scaler, but be safe
+            try:
+                del scaler
+            except:
+                pass
+            import gc
+            gc.collect()
+            logger.info(f"🧹 Freed scaler memory for {protocol}")
 
             # Log training completion
             self.db.log_training_session(
