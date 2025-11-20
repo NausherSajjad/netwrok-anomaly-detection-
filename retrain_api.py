@@ -11,9 +11,11 @@ This module handles:
 """
 
 import os
+import sys
 import logging
 import subprocess
 import threading
+import uuid
 from typing import Dict, List, Any, Optional
 from datetime import datetime, timedelta
 from pydantic import BaseModel, Field
@@ -33,6 +35,7 @@ db = get_db()
 router = APIRouter(prefix="/api/v1/retrain", tags=["retrain"])
 
 # Global dict to track running training jobs
+# Structure: {job_id: {status, progress, message, started_at, process, ...}}
 training_jobs = {}
 
 
@@ -42,12 +45,14 @@ training_jobs = {}
 
 class RetrainingRequest(BaseModel):
     """Request model for manual retraining"""
-    protocols: Optional[List[str]] = Field(None, description="List of protocols to retrain (null = all)")
+    protocols: List[str] = Field(..., description="List of protocols to train (e.g., ['conn', 'dns', 'http'])")
     data_path: str = Field(..., description="Path to training data directory")
-    auto_discover: bool = Field(default=True, description="Auto-discover date folders")
-    chunk_size: int = Field(default=150, description="Chunk size in MB for large files")
-    max_slips_samples: int = Field(default=50000, description="Max samples for SLIPS training")
-    cpu_cores: Optional[int] = Field(None, description="Number of CPU cores to use")
+    auto_discover: bool = Field(default=False, description="Auto-discover date folders")
+    detect: bool = Field(default=False, description="Run detection after training")
+    min_samples: Optional[int] = Field(None, description="Minimum samples for training")
+    max_samples: Optional[int] = Field(None, description="Maximum samples for training")
+    cpu_cores: Optional[int] = Field(None, description="CPU cores to use")
+    verbose: bool = Field(default=False, description="Verbose logging")
 
 
 class RetrainingSchedule(BaseModel):
@@ -98,8 +103,8 @@ async def start_manual_retraining(
         if not os.path.exists(request.data_path):
             raise HTTPException(status_code=404, detail=f"Data path not found: {request.data_path}")
 
-        # Generate job ID
-        job_id = f"training_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        # Generate job ID as UUID (required by database training_logs.session_id)
+        job_id = str(uuid.uuid4())
 
         # Initialize job status
         training_jobs[job_id] = {
@@ -147,21 +152,32 @@ def run_training_job(job_id: str, request: RetrainingRequest, user_id: str):
         training_jobs[job_id]["message"] = "Starting training process..."
         training_jobs[job_id]["progress"] = 0.1
 
-        # Build command
+        # Build command (use sys.executable to use the same Python as the API server)
         cmd = [
-            "python",
-            "train_with_splitter.py",
+            sys.executable,
+            "train.py",
             "--data", request.data_path,
-            "--train",
-            "--chunk-size", str(request.chunk_size),
-            "--max-slips-samples", str(request.max_slips_samples)
+            "--train"
         ]
 
+        # Add optional flags
         if request.auto_discover:
             cmd.append("--auto-discover")
 
-        if request.cpu_cores:
+        if request.detect:
+            cmd.append("--detect")
+
+        if request.min_samples is not None:
+            cmd.extend(["--min-samples", str(request.min_samples)])
+
+        if request.max_samples is not None:
+            cmd.extend(["--max-samples", str(request.max_samples)])
+
+        if request.cpu_cores is not None:
             cmd.extend(["--cpu-cores", str(request.cpu_cores)])
+
+        if request.verbose:
+            cmd.append("--verbose")
 
         # Log training start to database
         session_id = job_id
@@ -178,20 +194,28 @@ def run_training_job(job_id: str, request: RetrainingRequest, user_id: str):
         training_jobs[job_id]["message"] = "Training models..."
         training_jobs[job_id]["progress"] = 0.3
 
-        # Execute training command
+        # Execute training command (no timeout - training can take hours)
+        # Use Popen instead of run so we can store process handle for cancellation
         logger.info(f"Executing training command: {' '.join(cmd)}")
-        result = subprocess.run(
+        process = subprocess.Popen(
             cmd,
-            capture_output=True,
-            text=True,
-            timeout=7200  # 2 hour timeout
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
         )
+
+        # Store process handle so we can cancel it later
+        training_jobs[job_id]["process"] = process
+        logger.info(f"📝 Training process started with PID: {process.pid}")
+
+        # Wait for completion (blocking, but in background task so it's OK)
+        stdout, stderr = process.communicate()
 
         # Update progress
         training_jobs[job_id]["progress"] = 0.9
 
         # Check result
-        if result.returncode == 0:
+        if process.returncode == 0:
             training_jobs[job_id]["status"] = "completed"
             training_jobs[job_id]["progress"] = 1.0
             training_jobs[job_id]["message"] = "Training completed successfully"
@@ -211,7 +235,7 @@ def run_training_job(job_id: str, request: RetrainingRequest, user_id: str):
         else:
             training_jobs[job_id]["status"] = "failed"
             training_jobs[job_id]["message"] = "Training failed"
-            training_jobs[job_id]["error"] = result.stderr
+            training_jobs[job_id]["error"] = stderr
             training_jobs[job_id]["completed_at"] = datetime.now()
 
             # Log failure to database
@@ -220,12 +244,12 @@ def run_training_job(job_id: str, request: RetrainingRequest, user_id: str):
                     protocol=protocol,
                     status="failed",
                     log_level="ERROR",
-                    message=f"Training failed: {result.stderr[:500]}",
+                    message=f"Training failed: {stderr[:500] if stderr else 'Unknown error'}",
                     session_id=session_id
                 )
 
             logger.error(f"❌ Training job failed: {job_id}")
-            logger.error(f"Error: {result.stderr}")
+            logger.error(f"Error: {stderr}")
 
     except subprocess.TimeoutExpired:
         training_jobs[job_id]["status"] = "failed"
@@ -263,7 +287,10 @@ async def get_training_status(
         if job_id not in training_jobs:
             raise HTTPException(status_code=404, detail=f"Training job not found: {job_id}")
 
-        job_status = training_jobs[job_id]
+        job_status = training_jobs[job_id].copy()
+
+        # Remove process object (not JSON serializable)
+        job_status.pop("process", None)
 
         return {
             "success": True,
@@ -274,6 +301,102 @@ async def get_training_status(
         raise
     except Exception as e:
         logger.error(f"Error getting training status: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/cancel/{job_id}", summary="Cancel running training job")
+async def cancel_training_job(
+    job_id: str,
+    current_user: User = Depends(require_permission("can_retrain_models"))
+):
+    """
+    Cancel a running training job
+
+    Path Parameters:
+    - job_id: The job ID to cancel
+
+    This will:
+    1. Terminate the training process (SIGTERM - graceful)
+    2. Update job status to 'cancelled'
+    3. Log cancellation to database
+
+    Returns success if job was running and cancelled successfully
+    """
+    try:
+        if job_id not in training_jobs:
+            raise HTTPException(status_code=404, detail=f"Training job not found: {job_id}")
+
+        job = training_jobs[job_id]
+
+        # Check if job is already completed or failed
+        if job["status"] in ["completed", "failed", "cancelled"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot cancel job with status: {job['status']}"
+            )
+
+        # Get the process
+        process = job.get("process")
+
+        if not process:
+            raise HTTPException(
+                status_code=500,
+                detail="No process handle found for this job"
+            )
+
+        # Check if process is still running
+        if process.poll() is not None:
+            # Process already finished
+            raise HTTPException(
+                status_code=400,
+                detail="Training process has already completed"
+            )
+
+        # Terminate the process (graceful shutdown)
+        logger.info(f"🛑 Cancelling training job: {job_id} (PID: {process.pid})")
+        process.terminate()
+
+        # Wait up to 5 seconds for graceful shutdown
+        try:
+            process.wait(timeout=5)
+            logger.info(f"✅ Training process terminated gracefully (PID: {process.pid})")
+        except subprocess.TimeoutExpired:
+            # Force kill if it doesn't terminate gracefully
+            logger.warning(f"⚠️ Force killing training process (PID: {process.pid})")
+            process.kill()
+            process.wait()
+            logger.info(f"✅ Training process force killed (PID: {process.pid})")
+
+        # Update job status
+        training_jobs[job_id]["status"] = "cancelled"
+        training_jobs[job_id]["message"] = f"Training cancelled by {current_user.username}"
+        training_jobs[job_id]["completed_at"] = datetime.now()
+        training_jobs[job_id]["cancelled_by"] = current_user.username
+
+        # Log cancellation to database
+        session_id = job_id
+        for protocol in (job.get("protocols") or ["all"]):
+            db.log_training_session(
+                protocol=protocol,
+                status="cancelled",
+                log_level="WARNING",
+                message=f"Training cancelled by user {current_user.username}",
+                session_id=session_id
+            )
+
+        logger.info(f"✅ Training job cancelled: {job_id} by {current_user.username}")
+
+        return {
+            "success": True,
+            "message": "Training job cancelled successfully",
+            "job_id": job_id,
+            "cancelled_by": current_user.username
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error cancelling training job: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

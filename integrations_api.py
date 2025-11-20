@@ -12,10 +12,12 @@ This module provides CRUD endpoints for:
 
 import os
 import logging
+import uuid as uuid_lib
 from typing import Dict, List, Any, Optional
 from datetime import datetime
 from pydantic import BaseModel, Field, HttpUrl
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
+from psycopg2.extras import Json
 
 from auth import get_current_active_user, require_permission, User
 from database import get_db
@@ -31,6 +33,22 @@ db = get_db()
 
 # Router for integrations endpoints
 router = APIRouter(prefix="/api/v1/integrations", tags=["integrations"])
+
+
+# ============================================================================
+# HELPER FUNCTIONS
+# ============================================================================
+
+def validate_uuid(uuid_string: str, param_name: str = "ID") -> str:
+    """Validate that a string is a valid UUID, raise HTTPException if not"""
+    try:
+        uuid_lib.UUID(uuid_string)
+        return uuid_string
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {param_name}: '{uuid_string}' is not a valid UUID. Please provide a valid UUID (e.g., '123e4567-e89b-12d3-a456-426614174000')"
+        )
 
 
 # ============================================================================
@@ -122,12 +140,12 @@ async def create_syslog_config(
                     INSERT INTO syslog_configs
                     (config_name, enabled, host, port, protocol, facility, format,
                      severity_filter, protocol_filter, tls_cert_path, tls_verify, created_by)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id
                 """, (
                     config.config_name, config.enabled, config.host, config.port,
                     config.protocol, config.facility, config.format,
-                    config.severity_filter, config.protocol_filter,
+                    Json(config.severity_filter or []), Json(config.protocol_filter or []),
                     config.tls_cert_path, config.tls_verify, current_user.id
                 ))
                 config_id = cur.fetchone()[0]
@@ -160,19 +178,22 @@ async def update_syslog_config(
     Requires 'can_modify_settings' permission (Admin only)
     """
     try:
+        # Validate UUID
+        validate_uuid(config_id, "syslog config_id")
+
         with db.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
                     UPDATE syslog_configs SET
                         config_name = %s, enabled = %s, host = %s, port = %s,
                         protocol = %s, facility = %s, format = %s,
-                        severity_filter = %s::jsonb, protocol_filter = %s::jsonb,
+                        severity_filter = %s, protocol_filter = %s,
                         tls_cert_path = %s, tls_verify = %s, updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s::uuid
                 """, (
                     config.config_name, config.enabled, config.host, config.port,
                     config.protocol, config.facility, config.format,
-                    config.severity_filter, config.protocol_filter,
+                    Json(config.severity_filter or []), Json(config.protocol_filter or []),
                     config.tls_cert_path, config.tls_verify, config_id
                 ))
                 conn.commit()
@@ -202,6 +223,9 @@ async def delete_syslog_config(
     Requires 'can_modify_settings' permission (Admin only)
     """
     try:
+        # Validate UUID
+        validate_uuid(config_id, "syslog config_id")
+
         with db.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM syslog_configs WHERE id = %s::uuid", (config_id,))
@@ -232,6 +256,9 @@ async def test_syslog_config(
     Requires 'can_modify_settings' permission (Admin only)
     """
     try:
+        # Validate UUID
+        validate_uuid(config_id, "syslog config_id")
+
         # Get config from database
         config = db.execute_query("""
             SELECT * FROM syslog_configs WHERE id = %s::uuid
@@ -300,6 +327,8 @@ async def get_syslog_deliveries(
         params = []
 
         if config_id:
+            # Validate UUID if provided
+            validate_uuid(config_id, "config_id")
             query += " AND syslog_config_id = %s::uuid"
             params.append(config_id)
 
@@ -373,12 +402,12 @@ async def create_webhook_config(
                     (webhook_name, webhook_url, enabled, http_method, headers, auth_type,
                      auth_token, severity_filter, protocol_filter, retry_count,
                      retry_delay_seconds, timeout_seconds, created_by)
-                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id
                 """, (
                     config.webhook_name, config.webhook_url, config.enabled,
-                    config.http_method, config.headers, config.auth_type,
-                    config.auth_token, config.severity_filter, config.protocol_filter,
+                    config.http_method, Json(config.headers or {}), config.auth_type,
+                    config.auth_token, Json(config.severity_filter or []), Json(config.protocol_filter or []),
                     config.retry_count, config.retry_delay_seconds,
                     config.timeout_seconds, current_user.id
                 ))
@@ -412,21 +441,24 @@ async def update_webhook_config(
     Requires 'can_modify_settings' permission (Admin only)
     """
     try:
+        # Validate UUID
+        validate_uuid(config_id, "webhook config_id")
+
         with db.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
                     UPDATE webhook_configs SET
                         webhook_name = %s, webhook_url = %s, enabled = %s,
-                        http_method = %s, headers = %s::jsonb, auth_type = %s,
-                        auth_token = %s, severity_filter = %s::jsonb,
-                        protocol_filter = %s::jsonb, retry_count = %s,
+                        http_method = %s, headers = %s, auth_type = %s,
+                        auth_token = %s, severity_filter = %s,
+                        protocol_filter = %s, retry_count = %s,
                         retry_delay_seconds = %s, timeout_seconds = %s,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s::uuid
                 """, (
                     config.webhook_name, config.webhook_url, config.enabled,
-                    config.http_method, config.headers, config.auth_type,
-                    config.auth_token, config.severity_filter, config.protocol_filter,
+                    config.http_method, Json(config.headers or {}), config.auth_type,
+                    config.auth_token, Json(config.severity_filter or []), Json(config.protocol_filter or []),
                     config.retry_count, config.retry_delay_seconds,
                     config.timeout_seconds, config_id
                 ))
@@ -457,6 +489,9 @@ async def delete_webhook_config(
     Requires 'can_modify_settings' permission (Admin only)
     """
     try:
+        # Validate UUID
+        validate_uuid(config_id, "webhook config_id")
+
         with db.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM webhook_configs WHERE id = %s::uuid", (config_id,))
@@ -487,6 +522,9 @@ async def test_webhook_config(
     Requires 'can_modify_settings' permission (Admin only)
     """
     try:
+        # Validate UUID
+        validate_uuid(config_id, "webhook config_id")
+
         # Get config from database
         config = db.execute_query("""
             SELECT * FROM webhook_configs WHERE id = %s::uuid
@@ -562,6 +600,8 @@ async def get_webhook_deliveries(
         params = []
 
         if config_id:
+            # Validate UUID if provided
+            validate_uuid(config_id, "config_id")
             query += " AND webhook_id = %s::uuid"
             params.append(config_id)
 
