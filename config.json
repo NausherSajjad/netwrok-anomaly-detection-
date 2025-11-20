@@ -189,6 +189,12 @@
       "categorical": [],
       "text": ["host", "port_proto", "service"],
       "derived": ["new_service"]
+    },
+    "rdp": {
+      "numeric": ["id.resp_p", "desktop_width", "desktop_height", "requested_color_depth", "cert_count", "client_build"],
+      "categorical": ["result", "security_protocol", "cert_type", "encryption_level", "encryption_method"],
+      "text": ["id.orig_h", "id.resp_h", "client_name"],
+      "derived": ["non_standard_rdp_port", "failed_auth", "weak_encryption"]
     }
   },
   "network_classification": {

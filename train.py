@@ -480,19 +480,6 @@ Examples:
         action='store_true',
         help='Detect anomalies from live .log files in the "current" folder'
     )
-
-    parser.add_argument(
-        '--use-database',
-        action='store_true',
-        default=False,
-        help='Read Zeek logs from PostgreSQL database instead of files (default: False, reads from files)'
-    )
-
-    parser.add_argument(
-        '--no-database',
-        action='store_true',
-        help='Disable database integration and use file-based storage only'
-    )
     
     parser.add_argument(
         '--continuous',
@@ -645,14 +632,8 @@ Examples:
     # Training phase
     if args.train:
         logger.info("🎓 Training phase started...")
-
-        # Determine database usage: use --use-database flag or disabled by --no-database
-        use_db = args.use_database if not args.no_database else False
-
-        if use_db:
-            logger.info("📦 Using PostgreSQL database for storage")
-        else:
-            logger.info("📁 Using file-based storage (database disabled)")
+        logger.info("📦 Using PostgreSQL database for models, config, rules, and anomalies")
+        logger.info("📁 Reading Zeek log files from disk")
 
         train_results = train_models(
             data_paths=data_paths,
@@ -662,7 +643,7 @@ Examples:
             max_cpu_cores=args.cpu_cores,
             max_ram_percent=args.max_ram_percent,
             enable_gpu=args.enable_gpu,
-            use_database=use_db
+            use_database=True  # Always use database
         )
         
         if 'error' in train_results:

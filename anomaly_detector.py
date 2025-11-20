@@ -961,12 +961,33 @@ class AnomalyDetector:
         try:
             features = []
             feature_names = []
-            
+
             # Get IP columns from config
             ip_columns = self.config.get('feature_extraction', {}).get('ip_columns', ['id.orig_h', 'id.resp_h'])
-            
+
+            # NEW: Get configured features for this protocol from config.json
+            features_config = self.config.get('features', {})
+            protocol_features = features_config.get(protocol, {})
+
+            # Determine which columns to process
+            if protocol_features:
+                # Use configured fields only
+                cols_to_process = []
+                cols_to_process.extend(protocol_features.get('numeric', []))
+                cols_to_process.extend(protocol_features.get('categorical', []))
+                cols_to_process.extend(protocol_features.get('text', []))
+                logger.info(f"[{protocol}] Generic extraction using CONFIGURED fields: {cols_to_process}")
+            else:
+                # Fallback: use all columns (OLD BEHAVIOR - may create noise)
+                cols_to_process = list(df.columns)
+                logger.warning(f"[{protocol}] Generic extraction using ALL fields (may create noise): {cols_to_process}")
+
             # Process each column
-            for col in df.columns:
+            for col in cols_to_process:
+                # Skip if column doesn't exist in dataframe
+                if col not in df.columns:
+                    logger.debug(f"[{protocol}] Configured field '{col}' not found in data, skipping")
+                    continue
                 if df[col].dtype in ['int64', 'float64']:
                     # Numeric column
                     features.append(df[col].fillna(0).values)

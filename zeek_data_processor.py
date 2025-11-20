@@ -1643,19 +1643,29 @@ class ZeekDataProcessor:
 
         # Use config loaded in __init__
         config = self.config
-        protocol_fields_map = config.get('protocol_feature_fields', {})
-        feature_cfg = config.get('feature_extraction', {})
-        numeric_fields = feature_cfg.get('numeric_columns', [])
 
-        # Determine which fields to use for this protocol
-        if protocol in protocol_fields_map:
-            fields_to_use = protocol_fields_map[protocol]
+        # NEW: Use the "features" section from config.json
+        features_config = config.get('features', {})
+        protocol_features = features_config.get(protocol, {})
+
+        # Extract configured fields for this protocol
+        if protocol_features:
+            # Combine numeric, categorical, and text fields (exclude derived for now)
+            fields_to_use = []
+            fields_to_use.extend(protocol_features.get('numeric', []))
+            fields_to_use.extend(protocol_features.get('categorical', []))
+            fields_to_use.extend(protocol_features.get('text', []))
+            numeric_fields = protocol_features.get('numeric', [])
+            logger.info(f"[{protocol}] Using CONFIGURED fields for ML: {fields_to_use}")
         else:
-            # Use all columns except ts and uid
+            # Fallback: Use all columns except ts and uid (OLD BEHAVIOR - creates noise)
             fields_to_use = [col for col in df.columns if col not in ('ts', 'uid')]
+            feature_cfg = config.get('feature_extraction', {})
+            numeric_fields = feature_cfg.get('numeric_columns', [])
+            logger.warning(f"[{protocol}] No feature config found! Using ALL fields (may create noise): {fields_to_use}")
 
         # Sanity check: print/log the fields being used
-        logger.info(f"[{protocol}] Using fields for ML: {fields_to_use}")
+        logger.info(f"[{protocol}] Final fields for ML ({len(fields_to_use)} features): {fields_to_use}")
 
         # Limit the number of features to avoid explosion
         if len(fields_to_use) > max_columns:
