@@ -39,7 +39,7 @@ class AnomalyDetector:
     
     def __init__(self, models_dir: str = "trained_models",
                  results_dir: str = "detection_results",
-                 config_path: str = "config.json"):
+                 config_path: str = "comprehensive_thresholds.json"):
         self.models_dir = Path(models_dir)
         self.results_dir = Path(results_dir)
         self.results_dir.mkdir(exist_ok=True)
@@ -60,7 +60,7 @@ class AnomalyDetector:
         # Load trained models from database
         self._load_trained_models()
 
-        # Load configuration from database (with fallback to config.json)
+        # Load configuration from database (with fallback to comprehensive_thresholds.json)
         self.config = self._load_config_from_db()
         self.thresholds = self.config.get('detection_thresholds', {})
         self.ml_thresholds = self.config.get('ml_thresholds', {})
@@ -303,8 +303,8 @@ class AnomalyDetector:
 
     def _load_config_from_db(self) -> dict:
         """
-        Load configuration from PostgreSQL database with fallback to config.json file
-        Priority: Database → config.json file → hardcoded defaults
+        Load configuration from PostgreSQL database with fallback to comprehensive_thresholds.json file
+        Priority: Database → comprehensive_thresholds.json file → hardcoded defaults
         """
         try:
             # STEP 1: Try loading from database first
@@ -328,7 +328,7 @@ class AnomalyDetector:
             except Exception as db_error:
                 logger.warning(f"⚠️ Could not load config from database: {db_error}, falling back to config file")
 
-            # STEP 2: Fallback to config.json file
+            # STEP 2: Fallback to comprehensive_thresholds.json file
             if os.path.exists(self.config_path):
                 try:
                     with open(self.config_path, 'r') as f:
@@ -944,22 +944,19 @@ class AnomalyDetector:
             # Get IP columns from config
             ip_columns = self.config.get('feature_extraction', {}).get('ip_columns', ['id.orig_h', 'id.resp_h'])
 
-            # NEW: Get configured features for this protocol from config.json
-            features_config = self.config.get('features', {})
-            protocol_features = features_config.get(protocol, {})
+            # Get configured features for this protocol from comprehensive_thresholds.json
+            protocol_feature_fields = self.config.get('protocol_feature_fields', {})
+            cols_to_process = protocol_feature_fields.get(protocol, None)
 
             # Determine which columns to process
-            if protocol_features:
-                # Use configured fields only
-                cols_to_process = []
-                cols_to_process.extend(protocol_features.get('numeric', []))
-                cols_to_process.extend(protocol_features.get('categorical', []))
-                cols_to_process.extend(protocol_features.get('text', []))
-                logger.info(f"[{protocol}] Generic extraction using CONFIGURED fields: {cols_to_process}")
+            if cols_to_process is not None:
+                # ✅ Protocol is configured - use specified fields
+                logger.info(f"[{protocol}] ✅ Generic extraction using CONFIGURED fields from comprehensive_thresholds.json: {cols_to_process}")
             else:
-                # Fallback: use all columns (OLD BEHAVIOR - may create noise)
-                cols_to_process = list(df.columns)
-                logger.warning(f"[{protocol}] Generic extraction using ALL fields (may create noise): {cols_to_process}")
+                # ❌ Protocol NOT configured - SKIP (no fallback to ALL columns!)
+                logger.warning(f"[{protocol}] ⚠️ Protocol NOT CONFIGURED in comprehensive_thresholds.json['protocol_feature_fields'] - SKIPPING detection")
+                logger.info(f"[{protocol}] 💡 To detect this protocol, add '{protocol}': [...fields...] to comprehensive_thresholds.json['protocol_feature_fields']")
+                return np.array([]), []
 
             # Process each column
             for col in cols_to_process:

@@ -189,12 +189,6 @@
       "categorical": [],
       "text": ["host", "port_proto", "service"],
       "derived": ["new_service"]
-    },
-    "rdp": {
-      "numeric": ["id.resp_p", "desktop_width", "desktop_height", "requested_color_depth", "cert_count", "client_build"],
-      "categorical": ["result", "security_protocol", "cert_type", "encryption_level", "encryption_method"],
-      "text": ["id.orig_h", "id.resp_h", "client_name"],
-      "derived": ["non_standard_rdp_port", "failed_auth", "weak_encryption"]
     }
   },
   "network_classification": {
@@ -354,6 +348,61 @@
       "dashboard_refresh_interval": 30,
       "max_anomalies_display": 1000,
       "enable_real_time_alerts": true
+    }
+  },
+  "memory_safety": {
+    "max_chunks_per_file": 999999999,
+    "max_lines_per_chunk": 20000,
+    "max_chunk_size_mb": 500,
+    "max_features_in_memory": 200,
+    "max_total_samples": 999999999,
+    "max_feature_matrix_mb": 5000,
+    "max_samples_after_truncate": 100000
+  },
+  "large_value_handling": {
+    "large_value_threshold": 1000000000,
+    "extreme_value_threshold": 10000000000,
+    "max_string_length": 10000,
+    "chunk_size": 50000,
+    "enable_log_scaling": true,
+    "enable_large_transfer_flags": true
+  },
+  "detection_thresholds": {
+    "conn": {
+      "long_connection_seconds": 3600,
+      "high_data_transfer_bytes": 10000000,
+      "port_scan_threshold": 20,
+      "connection_frequency_threshold": 100,
+      "data_exfiltration_ratio": 10.0
+    },
+    "dns": {
+      "high_traffic_queries": 1000,
+      "dga_entropy_threshold": 3.5,
+      "dns_tunneling_threshold": 100
+    }
+  },
+  "ml_thresholds": {
+    "isolation_forest": {
+      "anomaly_score_threshold": -0.1,
+      "high_severity_threshold": -0.3
+    },
+    "slips_ocsvm": {
+      "anomaly_score_threshold": -0.1,
+      "high_severity_threshold": -0.3
+    }
+  },
+  "false_positive_reduction": {
+    "whitelists": {
+      "trusted_ips": ["127.0.0.1", "::1", "192.168.1.1", "10.0.0.1"],
+      "trusted_domains": ["google.com", "microsoft.com", "*.talus.ch", "*.TANKRED.CH"]
+    }
+  },
+  "interpretation_guidelines": {
+    "conn": {
+      "long_connection": "Connection duration exceeds normal threshold. Normal: < 1 hour, Current: {duration}s"
+    },
+    "dns": {
+      "high_entropy": "DNS query has high entropy (potential DGA). Entropy: {entropy} (Normal: < 3.5)"
     }
   }
 } 

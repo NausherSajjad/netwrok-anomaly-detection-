@@ -1633,9 +1633,9 @@ class ZeekDataProcessor:
     def extract_robust_features(self, df: pd.DataFrame, protocol: str, max_columns: int = 20) -> Tuple[np.ndarray, List[str]]:
         """
         Extract features robustly using pandas - proven approach from NSA systems
-        Always includes all fields specified in the protocol_feature_fields config for every protocol.
-        If not present, uses all columns except ts and uid.
-        This patch guarantees only the correct fields are used, prevents accidental feature explosion, and adds logging.
+        Uses only fields specified in protocol_feature_fields config from comprehensive_thresholds.json.
+        If protocol not configured, SKIPS training (no fallback to all columns).
+        This prevents noise from random fields like 'cookie' that destroy model accuracy.
         NOW WITH LARGE VALUE HANDLING: Handles 7GB+ log entries without memory issues
         """
         if df.empty:
@@ -1644,25 +1644,23 @@ class ZeekDataProcessor:
         # Use config loaded in __init__
         config = self.config
 
-        # NEW: Use the "features" section from config.json
-        features_config = config.get('features', {})
-        protocol_features = features_config.get(protocol, {})
+        # Use the "protocol_feature_fields" section from comprehensive_thresholds.json
+        protocol_feature_fields = config.get('protocol_feature_fields', {})
+        fields_to_use = protocol_feature_fields.get(protocol, None)
 
         # Extract configured fields for this protocol
-        if protocol_features:
-            # Combine numeric, categorical, and text fields (exclude derived for now)
-            fields_to_use = []
-            fields_to_use.extend(protocol_features.get('numeric', []))
-            fields_to_use.extend(protocol_features.get('categorical', []))
-            fields_to_use.extend(protocol_features.get('text', []))
-            numeric_fields = protocol_features.get('numeric', [])
-            logger.info(f"[{protocol}] Using CONFIGURED fields for ML: {fields_to_use}")
-        else:
-            # Fallback: Use all columns except ts and uid (OLD BEHAVIOR - creates noise)
-            fields_to_use = [col for col in df.columns if col not in ('ts', 'uid')]
+        if fields_to_use is not None:
+            # ✅ Protocol is configured - use specified fields
+            logger.info(f"[{protocol}] ✅ Using CONFIGURED fields from comprehensive_thresholds.json: {fields_to_use}")
+
+            # Set numeric fields for feature extraction (used later in processing)
             feature_cfg = config.get('feature_extraction', {})
             numeric_fields = feature_cfg.get('numeric_columns', [])
-            logger.warning(f"[{protocol}] No feature config found! Using ALL fields (may create noise): {fields_to_use}")
+        else:
+            # ❌ Protocol NOT configured - SKIP (no fallback to ALL columns!)
+            logger.warning(f"[{protocol}] ⚠️ Protocol NOT CONFIGURED in comprehensive_thresholds.json['protocol_feature_fields'] - SKIPPING training")
+            logger.info(f"[{protocol}] 💡 To train this protocol, add '{protocol}': [...fields...] to comprehensive_thresholds.json['protocol_feature_fields']")
+            return np.array([]), []
 
         # Sanity check: print/log the fields being used
         logger.info(f"[{protocol}] Final fields for ML ({len(fields_to_use)} features): {fields_to_use}")
