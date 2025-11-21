@@ -58,20 +58,18 @@ class ModelTrainer:
                  max_slips_samples: int = 1000000,  # Limit for SLIPS training
                  max_cpu_cores: Optional[int] = None,
                  max_ram_percent: float = 0.9,
-                 enable_gpu: bool = False,
-                 use_database: bool = False):  # NEW: Support database mode
+                 enable_gpu: bool = False):
         self.models_dir = Path(models_dir)
         self.models_dir.mkdir(exist_ok=True)
         self.min_samples = min_samples
         self.max_samples = max_samples
         self.anomaly_ratio = anomaly_ratio
         self.max_slips_samples = max_slips_samples
-        self.use_database = use_database  # NEW: Store database mode flag
 
         # Initialize performance optimizer
         self.optimizer = get_optimizer(max_cpu_cores, max_ram_percent, enable_gpu)
 
-        # Initialize database connection
+        # Initialize database connection (ALWAYS used)
         self.db = get_db()
         logger.info("✅ Database connection initialized for model training")
 
@@ -79,11 +77,9 @@ class ModelTrainer:
         self.processor = ZeekDataProcessor()
         self.processor.optimizer = self.optimizer
 
-        # Log mode
-        if use_database:
-            logger.info("📦 ModelTrainer initialized in DATABASE mode - will read Zeek logs from PostgreSQL")
-        else:
-            logger.info("📂 ModelTrainer initialized in FILE mode - will read Zeek logs from disk")
+        # Log training mode
+        logger.info("📦 Models will be SAVED to PostgreSQL database")
+        logger.info("📂 Zeek logs will be READ from disk (--data argument)")
         
         # Isolation Forest configuration (optimized for high-memory systems)
         self.iso_config = {
@@ -115,17 +111,12 @@ class ModelTrainer:
         # Optimize NumPy operations
         optimize_numpy_operations()
 
-        # Discover available data (from database or files)
-        if self.use_database:
-            # Database mode: data_dirs can be None or a protocol filter
-            protocol_filter = data_dirs[0] if data_dirs and len(data_dirs) == 1 else None
-            protocol_files = self.processor.discover_zeek_files_from_database(protocol=protocol_filter)
-            logger.info(f"📦 Discovered files from database")
-        else:
-            # File mode: data_dirs are actual directories
-            protocol_files = self.processor.discover_zeek_files(data_dirs)
-            logger.info(f"📂 Discovered files from directories")
-        
+        # Discover available Zeek log files from directories
+        # NOTE: use_database controls WHERE TO SAVE models, not where to READ data
+        # Data is ALWAYS read from files provided via --data argument
+        protocol_files = self.processor.discover_zeek_files(data_dirs)
+        logger.info(f"📂 Discovered Zeek log files from directories: {data_dirs}")
+
         if not protocol_files:
             logger.error("❌ No protocol files found!")
             return {'error': 'No protocol files found'}
@@ -235,21 +226,22 @@ class ModelTrainer:
         logger.info(f"  ⏱️ Total time: {training_time:.2f} minutes")
         
         return results
-    
-    def _extract_zeek_field_names(self, file_path: str) -> Optional[List[str]]:
-        """Extract original Zeek field names from log file header (minimal helper)"""
-        try:
-            import gzip
-            opener = gzip.open if file_path.endswith('.gz') else open
-            with opener(file_path, 'rt', encoding='utf-8', errors='ignore') as f:
-                for line in f:
-                    if line.startswith('#fields'):
-                        return line.strip().split('\t')[1:]
-                    elif not line.startswith('#'):
-                        break
-        except Exception as e:
-            logger.debug(f"Could not extract field names from {file_path}: {e}")
-        return None
+
+    # COMMENTED OUT: Not in client's original code, but kept for potential future use
+    # def _extract_zeek_field_names(self, file_path: str) -> Optional[List[str]]:
+    #     """Extract original Zeek field names from log file header (minimal helper)"""
+    #     try:
+    #         import gzip
+    #         opener = gzip.open if file_path.endswith('.gz') else open
+    #         with opener(file_path, 'rt', encoding='utf-8', errors='ignore') as f:
+    #             for line in f:
+    #                 if line.startswith('#fields'):
+    #                     return line.strip().split('\t')[1:]
+    #                 elif not line.startswith('#'):
+    #                     break
+    #     except Exception as e:
+    #         logger.debug(f"Could not extract field names from {file_path}: {e}")
+    #     return None
 
     def _train_dual_models(self, protocol: str, file_paths: List[str]) -> Dict[str, Any]:
         """
@@ -259,12 +251,13 @@ class ModelTrainer:
         try:
             logger.info(f"📊 Processing {protocol.upper()} with dual-model approach...")
 
+            # COMMENTED OUT: Not in client's original code, but kept for potential future use
             # Extract original Zeek field names from first file (for detection phase)
-            zeek_field_names = None
-            if file_paths:
-                zeek_field_names = self._extract_zeek_field_names(file_paths[0])
-                if zeek_field_names:
-                    logger.info(f"✅ Extracted {len(zeek_field_names)} original Zeek field names for {protocol}")
+            # zeek_field_names = None
+            # if file_paths:
+            #     zeek_field_names = self._extract_zeek_field_names(file_paths[0])
+            #     if zeek_field_names:
+            #         logger.info(f"✅ Extracted {len(zeek_field_names)} original Zeek field names for {protocol}")
 
             # Special logging for conn protocol
             if protocol == 'conn':
@@ -371,8 +364,8 @@ class ModelTrainer:
                     'test_samples': X_test.shape[0],
                     'features': X.shape[1],
                     'anomaly_ratio': self.anomaly_ratio,
-                    'enhanced_samples': len(X), # No longer enhanced samples
-                    'zeek_field_names': zeek_field_names  # Add original Zeek field names
+                    'enhanced_samples': len(X)  # No longer enhanced samples
+                    # 'zeek_field_names': zeek_field_names  # COMMENTED OUT: Not in client's original
                 }
             )
             
@@ -476,6 +469,21 @@ class ModelTrainer:
             test_anomalies = np.sum(test_pred == -1)
             anomaly_rate = (test_anomalies / len(test_pred)) * 100
 
+            # Calculate score statistics for monitoring
+            score_mean = float(np.mean(test_scores))
+            score_std = float(np.std(test_scores))
+            score_min = float(np.min(test_scores))
+            score_max = float(np.max(test_scores))
+
+            # Calculate percentiles for score distribution
+            score_percentiles = {
+                'p25': float(np.percentile(test_scores, 25)),
+                'p50': float(np.percentile(test_scores, 50)),
+                'p75': float(np.percentile(test_scores, 75)),
+                'p95': float(np.percentile(test_scores, 95)),
+                'p99': float(np.percentile(test_scores, 99))
+            }
+
             return {
                 'status': 'success',
                 'model': model,
@@ -484,6 +492,11 @@ class ModelTrainer:
                     'anomalies_detected': int(test_anomalies),
                     'total_samples': len(test_pred),
                     'contamination': contamination,
+                    'score_mean': score_mean,
+                    'score_std': score_std,
+                    'score_min': score_min,
+                    'score_max': score_max,
+                    'score_percentiles': score_percentiles,
                     'model_type': 'isolation_forest'
                 }
             }
@@ -557,10 +570,25 @@ class ModelTrainer:
             logger.info(f"    ⏳ Evaluating SLIPS One-Class SVM on test set...")
             test_pred = model.predict(X_test)
             test_scores = model.decision_function(X_test)
-            
+
             # Calculate unsupervised metrics
             test_anomalies = np.sum(test_pred == -1)
             anomaly_rate = (test_anomalies / len(test_pred)) * 100
+
+            # Calculate score statistics for monitoring
+            score_mean = float(np.mean(test_scores))
+            score_std = float(np.std(test_scores))
+            score_min = float(np.min(test_scores))
+            score_max = float(np.max(test_scores))
+
+            # Calculate percentiles for score distribution
+            score_percentiles = {
+                'p25': float(np.percentile(test_scores, 25)),
+                'p50': float(np.percentile(test_scores, 50)),
+                'p75': float(np.percentile(test_scores, 75)),
+                'p95': float(np.percentile(test_scores, 95)),
+                'p99': float(np.percentile(test_scores, 99))
+            }
 
             return {
                 'status': 'success',
@@ -570,6 +598,11 @@ class ModelTrainer:
                     'anomalies_detected': int(test_anomalies),
                     'total_samples': len(test_pred),
                     'nu': self.slips_config['nu'],
+                    'score_mean': score_mean,
+                    'score_std': score_std,
+                    'score_min': score_min,
+                    'score_max': score_max,
+                    'score_percentiles': score_percentiles,
                     'model_type': 'slips_ocsvm_hybrid',
                     'training_samples_used': X_train_slips.shape[0],
                     'original_samples': X_train.shape[0],
@@ -634,10 +667,25 @@ class ModelTrainer:
             logger.info(f"    ⏳ Evaluating SLIPS One-Class SVM on test set...")
             test_pred = model.predict(X_test)
             test_scores = model.decision_function(X_test)
-            
+
             # Calculate unsupervised metrics
             test_anomalies = np.sum(test_pred == -1)
             anomaly_rate = (test_anomalies / len(test_pred)) * 100
+
+            # Calculate score statistics for monitoring
+            score_mean = float(np.mean(test_scores))
+            score_std = float(np.std(test_scores))
+            score_min = float(np.min(test_scores))
+            score_max = float(np.max(test_scores))
+
+            # Calculate percentiles for score distribution
+            score_percentiles = {
+                'p25': float(np.percentile(test_scores, 25)),
+                'p50': float(np.percentile(test_scores, 50)),
+                'p75': float(np.percentile(test_scores, 75)),
+                'p95': float(np.percentile(test_scores, 95)),
+                'p99': float(np.percentile(test_scores, 99))
+            }
 
             return {
                 'status': 'success',
@@ -647,6 +695,11 @@ class ModelTrainer:
                     'anomalies_detected': int(test_anomalies),
                     'total_samples': len(test_pred),
                     'nu': self.slips_config['nu'],
+                    'score_mean': score_mean,
+                    'score_std': score_std,
+                    'score_min': score_min,
+                    'score_max': score_max,
+                    'score_percentiles': score_percentiles,
                     'model_type': 'slips_ocsvm'
                 }
             }
@@ -676,7 +729,7 @@ class ModelTrainer:
                 'model_types': ['isolation_forest', 'slips_ocsvm'],
                 'trained_at': datetime.now().isoformat(),
                 'feature_names': feature_names,
-                'zeek_field_names': metrics.get('zeek_field_names', []),
+                # 'zeek_field_names': metrics.get('zeek_field_names', []),  # COMMENTED OUT: Not in client's original
                 'feature_columns': feature_names,
                 'isolation_forest_config': self.iso_config,
                 'slips_ocsvm_config': self.slips_config,
@@ -706,7 +759,12 @@ class ModelTrainer:
                     features_count=metrics.get('features'),
                     feature_names=feature_names,
                     contamination=iso_metrics.get('contamination', self.iso_config['contamination']),
-                    anomaly_rate=iso_metrics.get('anomaly_rate')
+                    anomaly_rate=iso_metrics.get('anomaly_rate'),
+                    score_mean=iso_metrics.get('score_mean'),
+                    score_std=iso_metrics.get('score_std'),
+                    score_min=iso_metrics.get('score_min'),
+                    score_max=iso_metrics.get('score_max'),
+                    score_percentiles=iso_metrics.get('score_percentiles', {})
                 )
 
                 if iso_id is not None:
@@ -738,7 +796,12 @@ class ModelTrainer:
                     features_count=metrics.get('features'),
                     feature_names=feature_names,
                     contamination=slips_metrics.get('nu', self.slips_config['nu']),
-                    anomaly_rate=slips_metrics.get('anomaly_rate')
+                    anomaly_rate=slips_metrics.get('anomaly_rate'),
+                    score_mean=slips_metrics.get('score_mean'),
+                    score_std=slips_metrics.get('score_std'),
+                    score_min=slips_metrics.get('score_min'),
+                    score_max=slips_metrics.get('score_max'),
+                    score_percentiles=slips_metrics.get('score_percentiles', {})
                 )
                 saved_models['slips_ocsvm'] = slips_id
                 logger.info(f"✅ Saved SLIPS SVM for {protocol}")

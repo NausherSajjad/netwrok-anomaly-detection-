@@ -1074,27 +1074,8 @@ class AnomalyDetector:
             if protocol in self.isolation_forest_models:
                 iso_scores = self.isolation_forest_models[protocol].score_samples(X_scaled)
 
-                # Get threshold from metadata (calculated during training) or fall back to config
-                protocol_metadata = self.metadata.get(protocol, {})
-
-                # Try to get Isolation Forest-specific metadata if stored separately
-                iso_metadata = protocol_metadata.get('isolation_forest', protocol_metadata)
-                iso_threshold = iso_metadata.get('threshold')
-
-                if iso_threshold is None:
-                    # Try from ml_thresholds config
-                    iso_threshold = self.ml_thresholds.get('isolation_forest', {}).get('anomaly_score_threshold')
-
-                if iso_threshold is None:
-                    # Calculate from score percentiles if available
-                    score_percentiles = iso_metadata.get('score_percentiles', {})
-                    if 'p1' in score_percentiles:
-                        iso_threshold = score_percentiles['p1']
-                    elif 'score_mean' in iso_metadata and 'score_std' in iso_metadata:
-                        # Use 1% contamination threshold (2.33 std below mean)
-                        iso_threshold = iso_metadata['score_mean'] - (2.33 * iso_metadata['score_std'])
-                    else:
-                        iso_threshold = -0.4  # Conservative default
+                # Use fixed threshold from config (client's original approach)
+                iso_threshold = self.ml_thresholds['isolation_forest']['anomaly_score_threshold']
 
                 # DIAGNOSTIC: Log score statistics
                 logger.info(f"🔍 {protocol.upper()} Isolation Forest Scores:")
@@ -1160,27 +1141,8 @@ class AnomalyDetector:
             if protocol in self.slips_ocsvm_models:
                 slips_scores = self.slips_ocsvm_models[protocol].score_samples(X_scaled)
 
-                # Get threshold from metadata (calculated during training) or fall back to config
-                protocol_metadata = self.metadata.get(protocol, {})
-
-                # Try to get SLIPS-specific metadata if stored separately
-                slips_metadata = protocol_metadata.get('slips_ocsvm', protocol_metadata)
-                slips_threshold = slips_metadata.get('threshold')
-
-                if slips_threshold is None:
-                    # Try from ml_thresholds config
-                    slips_threshold = self.ml_thresholds.get('slips_ocsvm', {}).get('anomaly_score_threshold')
-
-                if slips_threshold is None:
-                    # Calculate from score percentiles if available
-                    score_percentiles = slips_metadata.get('score_percentiles', {})
-                    if 'p1' in score_percentiles:
-                        slips_threshold = score_percentiles['p1']
-                    elif 'score_mean' in slips_metadata and 'score_std' in slips_metadata:
-                        # Use 1% contamination threshold (2.33 std below mean)
-                        slips_threshold = slips_metadata['score_mean'] - (2.33 * slips_metadata['score_std'])
-                    else:
-                        slips_threshold = 0  # Conservative default for OCSVM
+                # Use fixed threshold from config (client's original approach)
+                slips_threshold = self.ml_thresholds['slips_ocsvm']['anomaly_score_threshold']
 
                 # DIAGNOSTIC: Log score statistics
                 logger.info(f"🔍 {protocol.upper()} SLIPS OCSVM Scores:")

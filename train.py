@@ -140,8 +140,7 @@ def train_models(data_paths: List[str], models_dir: str,
                 max_ram_percent: float = 0.9,
                 enable_gpu: bool = False,
                 max_slips_samples: int = 1000000,
-                model_trainer: ModelTrainer = None,
-                use_database: bool = True) -> Dict[str, Any]:
+                model_trainer: ModelTrainer = None) -> Dict[str, Any]:
     """Train models on the provided data with performance optimization"""
     logger.info("🚀 Starting model training phase with performance optimization...")
 
@@ -154,8 +153,7 @@ def train_models(data_paths: List[str], models_dir: str,
             max_cpu_cores=max_cpu_cores,
             max_ram_percent=max_ram_percent,
             enable_gpu=enable_gpu,
-            max_slips_samples=max_slips_samples,
-            use_database=use_database
+            max_slips_samples=max_slips_samples
         )
     else:
         trainer = model_trainer
@@ -632,7 +630,7 @@ Examples:
     # Training phase
     if args.train:
         logger.info("🎓 Training phase started...")
-        logger.info("📦 Using PostgreSQL database for models, config, rules, and anomalies")
+        logger.info("📦 Models will be saved to PostgreSQL database")
         logger.info("📁 Reading Zeek log files from disk")
 
         train_results = train_models(
@@ -642,8 +640,7 @@ Examples:
             max_samples=args.max_samples,
             max_cpu_cores=args.cpu_cores,
             max_ram_percent=args.max_ram_percent,
-            enable_gpu=args.enable_gpu,
-            use_database=True  # Always use database
+            enable_gpu=args.enable_gpu
         )
         
         if 'error' in train_results:
