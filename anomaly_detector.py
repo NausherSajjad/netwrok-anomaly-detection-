@@ -22,7 +22,6 @@ import ipaddress
 from urllib.parse import urlparse
 import re
 import fnmatch
-import yaml  # NEW: For loading rules.yaml
 from database import get_db
 
 # Configure logging
@@ -40,13 +39,13 @@ class AnomalyDetector:
     
     def __init__(self, models_dir: str = "trained_models",
                  results_dir: str = "detection_results",
-                 config_path: str = "comprehensive_thresholds.json",
-                 rules_path: str = "rules.yaml"):
+                 config_path: str = "config.json"):
         self.models_dir = Path(models_dir)
         self.results_dir = Path(results_dir)
         self.results_dir.mkdir(exist_ok=True)
         self.live_log_path = self.results_dir / 'live_anomalies.log'
         self._live_log_lock = threading.Lock()
+        self.config_path = config_path
 
         # Initialize database connection
         self.db = get_db()
@@ -61,16 +60,11 @@ class AnomalyDetector:
         # Load trained models from database
         self._load_trained_models()
 
-        # Load configuration from database
+        # Load configuration from database (with fallback to config.json)
         self.config = self._load_config_from_db()
         self.thresholds = self.config.get('detection_thresholds', {})
         self.ml_thresholds = self.config.get('ml_thresholds', {})
         self.interpretation_guidelines = self.config.get('interpretation_guidelines', {})
-
-        # Load rules from rules.yaml (NEW - for rule-based detection)
-        self.rules_path = rules_path
-        self.rules = self._load_rules_from_yaml()
-        logger.info(f"✅ Loaded {len(self.rules)} rules from {rules_path}")
         
         # False positive reduction configuration
         self.fp_config = self.config.get('false_positive_reduction', {})
@@ -97,42 +91,6 @@ class AnomalyDetector:
             'auto_excluded': 0
         }
         
-    def _load_rules_from_yaml(self) -> list:
-        """
-        Load detection rules from database (with fallback to rules.yaml file)
-        Synchronized workflow: DB first, then file fallback
-        """
-        try:
-            # STEP 1: Try loading from database first
-            try:
-                db_rules = self.db.load_all_rules(enabled_only=True)
-                if db_rules:
-                    logger.info(f"📋 Successfully loaded {len(db_rules)} rules from DATABASE")
-                    return db_rules
-                else:
-                    logger.info("⚠️ No rules found in database, falling back to file")
-            except Exception as db_error:
-                logger.warning(f"⚠️ Could not load rules from database: {db_error}, falling back to file")
-
-            # STEP 2: Fallback to rules.yaml file
-            if not os.path.exists(self.rules_path):
-                logger.warning(f"⚠️ Rules file not found: {self.rules_path}, using empty rules")
-                return []
-
-            with open(self.rules_path, 'r', encoding='utf-8') as f:
-                rules_data = yaml.safe_load(f)
-
-            if not rules_data or 'rules' not in rules_data:
-                logger.warning(f"⚠️ No rules found in {self.rules_path}")
-                return []
-
-            rules = rules_data.get('rules', [])
-            logger.info(f"📋 Successfully loaded {len(rules)} rules from FILE (fallback)")
-            return rules
-
-        except Exception as e:
-            logger.error(f"❌ Error loading rules: {e}")
-            return []
 
     def _load_file_positions(self):
         """Load saved file positions from database"""
@@ -344,29 +302,50 @@ class AnomalyDetector:
             logger.error(f"❌ Error loading models from database: {e}")
 
     def _load_config_from_db(self) -> dict:
-        """Load configuration from PostgreSQL database"""
+        """
+        Load configuration from PostgreSQL database with fallback to config.json file
+        Priority: Database → config.json file → hardcoded defaults
+        """
         try:
-            # Load all configurations from database
-            all_configs = self.db.load_all_configs()
+            # STEP 1: Try loading from database first
+            try:
+                all_configs = self.db.load_all_configs()
 
-            if not all_configs:
-                logger.warning("⚠️  No configurations found in database, using defaults")
-                return self._get_default_config()
+                if all_configs:
+                    # Merge all threshold configurations
+                    merged_config = {}
 
-            # Merge all threshold configurations
-            merged_config = {}
+                    for config_key, config_value in all_configs.items():
+                        if config_key.startswith('thresholds_'):
+                            # Remove 'thresholds_' prefix
+                            key = config_key.replace('thresholds_', '')
+                            merged_config[key] = config_value
 
-            for config_key, config_value in all_configs.items():
-                if config_key.startswith('thresholds_'):
-                    # Remove 'thresholds_' prefix
-                    key = config_key.replace('thresholds_', '')
-                    merged_config[key] = config_value
+                    logger.info(f"✅ Loaded {len(merged_config)} configuration sections from DATABASE")
+                    return merged_config
+                else:
+                    logger.info("⚠️ No configurations found in database, falling back to config file")
+            except Exception as db_error:
+                logger.warning(f"⚠️ Could not load config from database: {db_error}, falling back to config file")
 
-            logger.info(f"✅ Loaded {len(merged_config)} configuration sections from database")
-            return merged_config
+            # STEP 2: Fallback to config.json file
+            if os.path.exists(self.config_path):
+                try:
+                    with open(self.config_path, 'r') as f:
+                        config = json.load(f)
+                    logger.info(f"✅ Loaded configuration from FILE: {self.config_path}")
+                    return config
+                except Exception as file_error:
+                    logger.warning(f"⚠️ Could not load config file {self.config_path}: {file_error}, using defaults")
+            else:
+                logger.warning(f"⚠️ Config file not found: {self.config_path}, using defaults")
+
+            # STEP 3: Fallback to hardcoded defaults
+            logger.info("⚠️ Using hardcoded default configuration")
+            return self._get_default_config()
 
         except Exception as e:
-            logger.error(f"❌ Error loading config from database: {e}")
+            logger.error(f"❌ Unexpected error in config loading: {e}, using defaults")
             return self._get_default_config()
     
     def start_continuous_monitoring(self, current_folder: str, check_interval: int = 30):
@@ -1316,29 +1295,23 @@ class AnomalyDetector:
             return 'medium'
     
     def _apply_rule_based_detection(self, protocol: str, df: pd.DataFrame, file_paths: List[str]) -> List[Dict]:
-        """Apply rule-based detection using rules.yaml"""
+        """Apply hardcoded rule-based detection"""
         anomalies = []
 
         try:
-            # NEW: Apply rules from rules.yaml
-            yaml_anomalies = self._apply_yaml_rules(protocol, df, file_paths)
-            anomalies.extend(yaml_anomalies)
-
-            # LEGACY: Keep hardcoded detection as fallback if no yaml rules match
-            if not yaml_anomalies:
-                if protocol == 'conn':
-                    anomalies.extend(self._detect_conn_anomalies(df, file_paths))
-                elif protocol == 'dns':
-                    anomalies.extend(self._detect_dns_anomalies(df, file_paths))
-                elif protocol == 'http':
-                    anomalies.extend(self._detect_http_anomalies(df, file_paths))
-                elif protocol == 'ssl':
-                    anomalies.extend(self._detect_ssl_anomalies(df, file_paths))
-                elif protocol == 'ssh':
-                    anomalies.extend(self._detect_ssh_anomalies(df, file_paths))
-                else:
-                    # Generic detection for other protocols
-                    anomalies.extend(self._detect_generic_anomalies(df, file_paths, protocol))
+            if protocol == 'conn':
+                anomalies.extend(self._detect_conn_anomalies(df, file_paths))
+            elif protocol == 'dns':
+                anomalies.extend(self._detect_dns_anomalies(df, file_paths))
+            elif protocol == 'http':
+                anomalies.extend(self._detect_http_anomalies(df, file_paths))
+            elif protocol == 'ssl':
+                anomalies.extend(self._detect_ssl_anomalies(df, file_paths))
+            elif protocol == 'ssh':
+                anomalies.extend(self._detect_ssh_anomalies(df, file_paths))
+            else:
+                # Generic detection for other protocols
+                anomalies.extend(self._detect_generic_anomalies(df, file_paths, protocol))
 
         except Exception as e:
             logger.error(f"❌ Error in rule-based detection for {protocol}: {e}")
