@@ -475,36 +475,14 @@ class ModelTrainer:
             # Calculate unsupervised metrics
             test_anomalies = np.sum(test_pred == -1)
             anomaly_rate = (test_anomalies / len(test_pred)) * 100
-            
-            # Calculate score statistics
-            score_mean = float(np.mean(test_scores))
-            score_std = float(np.std(test_scores))
-            score_min = float(np.min(test_scores))
-            score_max = float(np.max(test_scores))
-            
-            # Calculate percentiles for score distribution (including p1 for threshold)
-            score_percentiles = {
-                'p1': float(np.percentile(test_scores, 1)),
-                'p5': float(np.percentile(test_scores, 5)),
-                'p25': float(np.percentile(test_scores, 25)),
-                'p50': float(np.percentile(test_scores, 50)),
-                'p75': float(np.percentile(test_scores, 75)),
-                'p95': float(np.percentile(test_scores, 95)),
-                'p99': float(np.percentile(test_scores, 99))
-            }
-            
+
             return {
                 'status': 'success',
                 'model': model,
                 'metrics': {
-                'anomaly_rate': anomaly_rate,
-                'anomalies_detected': int(test_anomalies),
+                    'anomaly_rate': anomaly_rate,
+                    'anomalies_detected': int(test_anomalies),
                     'total_samples': len(test_pred),
-                    'score_mean': score_mean,
-                    'score_std': score_std,
-                    'score_min': score_min,
-                    'score_max': score_max,
-                    'score_percentiles': score_percentiles,
                     'contamination': contamination,
                     'model_type': 'isolation_forest'
                 }
@@ -583,24 +561,7 @@ class ModelTrainer:
             # Calculate unsupervised metrics
             test_anomalies = np.sum(test_pred == -1)
             anomaly_rate = (test_anomalies / len(test_pred)) * 100
-            
-            # Calculate score statistics
-            score_mean = float(np.mean(test_scores))
-            score_std = float(np.std(test_scores))
-            score_min = float(np.min(test_scores))
-            score_max = float(np.max(test_scores))
-            
-            # Calculate percentiles for score distribution (including p1 for threshold)
-            score_percentiles = {
-                'p1': float(np.percentile(test_scores, 1)),
-                'p5': float(np.percentile(test_scores, 5)),
-                'p25': float(np.percentile(test_scores, 25)),
-                'p50': float(np.percentile(test_scores, 50)),
-                'p75': float(np.percentile(test_scores, 75)),
-                'p95': float(np.percentile(test_scores, 95)),
-                'p99': float(np.percentile(test_scores, 99))
-            }
-            
+
             return {
                 'status': 'success',
                 'model': model,
@@ -608,11 +569,6 @@ class ModelTrainer:
                     'anomaly_rate': anomaly_rate,
                     'anomalies_detected': int(test_anomalies),
                     'total_samples': len(test_pred),
-                    'score_mean': score_mean,
-                    'score_std': score_std,
-                    'score_min': score_min,
-                    'score_max': score_max,
-                    'score_percentiles': score_percentiles,
                     'nu': self.slips_config['nu'],
                     'model_type': 'slips_ocsvm_hybrid',
                     'training_samples_used': X_train_slips.shape[0],
@@ -682,24 +638,7 @@ class ModelTrainer:
             # Calculate unsupervised metrics
             test_anomalies = np.sum(test_pred == -1)
             anomaly_rate = (test_anomalies / len(test_pred)) * 100
-            
-            # Calculate score statistics
-            score_mean = float(np.mean(test_scores))
-            score_std = float(np.std(test_scores))
-            score_min = float(np.min(test_scores))
-            score_max = float(np.max(test_scores))
-            
-            # Calculate percentiles for score distribution (including p1 for threshold)
-            score_percentiles = {
-                'p1': float(np.percentile(test_scores, 1)),
-                'p5': float(np.percentile(test_scores, 5)),
-                'p25': float(np.percentile(test_scores, 25)),
-                'p50': float(np.percentile(test_scores, 50)),
-                'p75': float(np.percentile(test_scores, 75)),
-                'p95': float(np.percentile(test_scores, 95)),
-                'p99': float(np.percentile(test_scores, 99))
-            }
-            
+
             return {
                 'status': 'success',
                 'model': model,
@@ -707,11 +646,6 @@ class ModelTrainer:
                     'anomaly_rate': anomaly_rate,
                     'anomalies_detected': int(test_anomalies),
                     'total_samples': len(test_pred),
-                    'score_mean': score_mean,
-                    'score_std': score_std,
-                    'score_min': score_min,
-                    'score_max': score_max,
-                    'score_percentiles': score_percentiles,
                     'nu': self.slips_config['nu'],
                     'model_type': 'slips_ocsvm'
                 }
@@ -757,45 +691,27 @@ class ModelTrainer:
                 }
             }
 
-            # Save Isolation Forest model to database with proper threshold
+            # Save Isolation Forest model to database
             if iso_model is not None and iso_result.get('status') == 'success':
                 iso_metrics = iso_result.get('metrics', {})
-
-                # Calculate proper threshold: For Isolation Forest with contamination=0.01,
-                # use the 1st percentile (most anomalous 1%)
-                # Scores are negative, so lower (more negative) = more anomalous
-                iso_threshold = iso_metrics.get('score_percentiles', {}).get('p1',
-                               iso_metrics.get('score_percentiles', {}).get('p5', -0.4))
-
-                # If p1 not available, calculate from mean and std
-                if 'p1' not in iso_metrics.get('score_percentiles', {}):
-                    score_mean = iso_metrics.get('score_mean', 0)
-                    score_std = iso_metrics.get('score_std', 1)
-                    # For 1% contamination, use ~2.33 std below mean (99th percentile)
-                    iso_threshold = score_mean - (2.33 * score_std)
 
                 iso_id = self.db.save_model(
                     protocol=protocol,
                     model_type='isolation_forest',
                     model_object=iso_model,
-                    metadata={**metadata, 'model_specific': 'isolation_forest', 'threshold': iso_threshold},
+                    metadata={**metadata, 'model_specific': 'isolation_forest'},
                     version=1,
                     training_samples=metrics.get('training_samples'),
                     test_samples=metrics.get('test_samples'),
                     features_count=metrics.get('features'),
                     feature_names=feature_names,
                     contamination=iso_metrics.get('contamination', self.iso_config['contamination']),
-                    anomaly_rate=iso_metrics.get('anomaly_rate'),
-                    score_mean=iso_metrics.get('score_mean'),
-                    score_std=iso_metrics.get('score_std'),
-                    score_min=iso_metrics.get('score_min'),
-                    score_max=iso_metrics.get('score_max'),
-                    score_percentiles=iso_metrics.get('score_percentiles', {})
+                    anomaly_rate=iso_metrics.get('anomaly_rate')
                 )
 
                 if iso_id is not None:
                     saved_models['isolation_forest'] = iso_id
-                    logger.info(f"✅ Saved Isolation Forest for {protocol} to DB (ID: {iso_id}, threshold: {iso_threshold:.4f})")
+                    logger.info(f"✅ Saved Isolation Forest for {protocol} to DB (ID: {iso_id})")
                 else:
                     logger.error(f"❌ Failed to save Isolation Forest for {protocol} to database")
 
@@ -807,43 +723,25 @@ class ModelTrainer:
             else:
                 logger.warning(f"⚠️ Skipping Isolation Forest save for {protocol} (model not trained successfully)")
 
-            # Save SLIPS One-Class SVM model to database with proper threshold
+            # Save SLIPS One-Class SVM model to database
             if slips_model is not None and slips_result.get('status') == 'success':
                 slips_metrics = slips_result.get('metrics', {})
-
-                # Calculate proper threshold: For OCSVM with nu=0.01,
-                # use the 1st percentile (lowest 1% of scores are anomalies)
-                # OCSVM scores are typically positive for inliers, negative/low for outliers
-                slips_threshold = slips_metrics.get('score_percentiles', {}).get('p1',
-                                 slips_metrics.get('score_percentiles', {}).get('p5', 0))
-
-                # If p1 not available, calculate from mean and std
-                if 'p1' not in slips_metrics.get('score_percentiles', {}):
-                    score_mean = slips_metrics.get('score_mean', 0)
-                    score_std = slips_metrics.get('score_std', 1)
-                    # For 1% contamination, use ~2.33 std below mean
-                    slips_threshold = score_mean - (2.33 * score_std)
 
                 slips_id = self.db.save_model(
                     protocol=protocol,
                     model_type='slips_ocsvm',
                     model_object=slips_model,
-                    metadata={**metadata, 'model_specific': 'slips_ocsvm', 'threshold': slips_threshold},
+                    metadata={**metadata, 'model_specific': 'slips_ocsvm'},
                     version=1,
                     training_samples=metrics.get('training_samples'),
                     test_samples=metrics.get('test_samples'),
                     features_count=metrics.get('features'),
                     feature_names=feature_names,
                     contamination=slips_metrics.get('nu', self.slips_config['nu']),
-                    anomaly_rate=slips_metrics.get('anomaly_rate'),
-                    score_mean=slips_metrics.get('score_mean'),
-                    score_std=slips_metrics.get('score_std'),
-                    score_min=slips_metrics.get('score_min'),
-                    score_max=slips_metrics.get('score_max'),
-                    score_percentiles=slips_metrics.get('score_percentiles', {})
+                    anomaly_rate=slips_metrics.get('anomaly_rate')
                 )
                 saved_models['slips_ocsvm'] = slips_id
-                logger.info(f"✅ Saved SLIPS SVM for {protocol} (threshold: {slips_threshold:.4f})")
+                logger.info(f"✅ Saved SLIPS SVM for {protocol}")
 
                 # CRITICAL: Delete slips_model immediately after saving to free memory
                 del slips_model
