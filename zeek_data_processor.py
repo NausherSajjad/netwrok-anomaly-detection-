@@ -196,6 +196,11 @@ class ZeekDataProcessor:
         """
         Load configuration from database (with fallback to file)
         Synchronized workflow: DB first, then file fallback
+
+        NEW FEATURE: Auto-migration from JSON to DB
+        - If DB is empty, automatically loads comprehensive_thresholds.json to DB
+        - Client only needs to run training command, no manual migration needed
+        - Ensures single source of truth in database for all future operations
         """
         try:
             # STEP 1: Try loading from database first
@@ -215,7 +220,30 @@ class ZeekDataProcessor:
                             logger.info(f"✅ Loaded config from DATABASE ({len(merged_config)} sections)")
                             return merged_config
                         else:
-                            logger.info("⚠️ No config found in database, falling back to file")
+                            # =================================================================
+                            # AUTO-MIGRATION: DB is empty, load from JSON file to DB
+                            # This ensures client doesn't need to run separate loader scripts
+                            # One-time migration happens automatically on first run
+                            # =================================================================
+                            logger.info("🔄 Database is empty - Auto-migrating comprehensive_thresholds.json to DB...")
+                            migration_success = self._migrate_json_to_db()
+
+                            if migration_success:
+                                # Now load from DB after migration
+                                all_configs = self.db.load_all_configs()
+                                merged_config = {}
+                                for config_key, config_value in all_configs.items():
+                                    if config_key.startswith('thresholds_'):
+                                        key = config_key.replace('thresholds_', '')
+                                        merged_config[key] = config_value
+
+                                if merged_config:
+                                    logger.info(f"✅ Auto-migration complete! Loaded {len(merged_config)} config sections from DB")
+                                    return merged_config
+
+                            # If migration failed, fall back to file
+                            logger.warning("⚠️ Auto-migration failed, falling back to file")
+
                 except Exception as db_error:
                     logger.warning(f"⚠️ Could not load config from database: {db_error}, falling back to file")
 
@@ -235,6 +263,111 @@ class ZeekDataProcessor:
         except Exception as e:
             logger.error(f"❌ Error loading config: {e}")
             return {}
+
+    def _migrate_json_to_db(self) -> bool:
+        """
+        Auto-migrate comprehensive_thresholds.json to database
+
+        Purpose:
+        - Provides seamless migration without manual intervention
+        - Client runs training command, migration happens automatically
+        - Establishes database as single source of truth
+
+        Returns:
+            bool: True if migration successful, False otherwise
+
+        Migration Strategy:
+        1. Read comprehensive_thresholds.json file
+        2. Parse all configuration sections
+        3. Insert into configurations table with 'thresholds_' prefix
+        4. Verify insertion was successful
+        5. Log summary of migrated configurations
+        """
+        try:
+            # ============================================================
+            # STEP 1: Read JSON configuration file
+            # ============================================================
+            config_path = os.path.join(os.path.dirname(__file__), 'comprehensive_thresholds.json')
+
+            if not os.path.exists(config_path):
+                logger.error(f"❌ Cannot migrate: {config_path} not found")
+                return False
+
+            with open(config_path, 'r') as f:
+                json_config = json.load(f)
+
+            logger.info(f"📖 Read {len(json_config)} sections from comprehensive_thresholds.json")
+
+            # ============================================================
+            # STEP 2: Prepare configurations for database insertion
+            # Each section from JSON becomes a row in configurations table
+            # Prefix with 'thresholds_' for easy identification
+            # ============================================================
+            migration_count = 0
+            skipped_count = 0
+
+            for section_key, section_value in json_config.items():
+                try:
+                    # ============================================================
+                    # STEP 3: Insert into database using upsert logic
+                    # ============================================================
+                    # Prepare database key: prefix with 'thresholds_' for identification
+                    # Example: 'protocol_feature_fields' → 'thresholds_protocol_feature_fields'
+                    config_key = f"thresholds_{section_key}"
+
+                    # Call database save_config method with INDIVIDUAL PARAMETERS
+                    # Why individual params instead of dict?
+                    # - More explicit and clear (you see exactly what's being passed)
+                    # - IDE autocomplete works (helps catch typos)
+                    # - Type checking works at development time
+                    # - Simpler to read and maintain
+                    #
+                    # Database method signature:
+                    #   save_config(config_key, config_value, config_type, description, updated_by)
+                    #
+                    # Each JSON section becomes one row in configurations table:
+                    #   config_key: 'thresholds_protocol_feature_fields'
+                    #   config_value: {actual JSON data} (stored as JSONB)
+                    #   config_type: 'thresholds'
+                    #   description: Human-readable description
+                    #
+                    # UPSERT behavior: If config_key exists, UPDATE; else INSERT
+                    # This makes migration idempotent (safe to run multiple times)
+                    success = self.db.save_config(
+                        config_key=config_key,                    # Unique identifier
+                        config_value=section_value,               # JSON data (becomes JSONB)
+                        config_type='thresholds',                 # Category for filtering
+                        description=f"Auto-migrated from comprehensive_thresholds.json - {section_key} configuration"
+                    )
+
+                    # Track migration results
+                    if success:
+                        migration_count += 1
+                        logger.debug(f"  ✅ Migrated: {section_key}")
+                    else:
+                        skipped_count += 1
+                        logger.warning(f"  ⚠️ Failed to migrate: {section_key}")
+
+                except Exception as insert_error:
+                    logger.warning(f"  ⚠️ Could not migrate {section_key}: {insert_error}")
+                    skipped_count += 1
+                    continue
+
+            # ============================================================
+            # STEP 4: Verify migration success
+            # ============================================================
+            if migration_count > 0:
+                logger.info(f"✅ Auto-migration complete: {migration_count} configs migrated, {skipped_count} skipped")
+                logger.info(f"💾 Configuration now stored in database (single source of truth)")
+                logger.info(f"🔄 Future runs will read from database automatically")
+                return True
+            else:
+                logger.error(f"❌ Auto-migration failed: No configs were migrated")
+                return False
+
+        except Exception as e:
+            logger.error(f"❌ Auto-migration error: {e}")
+            return False
 
     def discover_zeek_files(self, data_dirs: List[str]) -> Dict[str, List[str]]:
         """Discover all Zeek log files across multiple directories"""

@@ -4,6 +4,23 @@
 -- Extracted from: ndr_system database
 -- ================================================================================
 
+-- ================================================================================
+-- SEQUENCES (Required for auto-incrementing integer IDs)
+-- ================================================================================
+
+CREATE SEQUENCE IF NOT EXISTS alerts_id_seq;
+CREATE SEQUENCE IF NOT EXISTS alerts_ml_id_seq;
+CREATE SEQUENCE IF NOT EXISTS conn_pairs_id_seq;
+CREATE SEQUENCE IF NOT EXISTS conn_used_id_seq;
+CREATE SEQUENCE IF NOT EXISTS dns_answers_id_seq;
+CREATE SEQUENCE IF NOT EXISTS smtp_fails_id_seq;
+CREATE SEQUENCE IF NOT EXISTS ssh_versions_id_seq;
+CREATE SEQUENCE IF NOT EXISTS tls_seen_id_seq;
+
+-- ================================================================================
+-- TABLES
+-- ================================================================================
+
 -- Table 1/46: active_hosts
 CREATE TABLE IF NOT EXISTS active_hosts (
     id UUID NOT NULL DEFAULT uuid_generate_v4(),
@@ -678,65 +695,279 @@ CREATE TABLE IF NOT EXISTS whitelists (
 -- PRIMARY KEYS AND CONSTRAINTS
 -- ================================================================================
 
-ALTER TABLE active_hosts ADD PRIMARY KEY (id);
-ALTER TABLE alerts ADD PRIMARY KEY (id);
-ALTER TABLE alerts_ml ADD PRIMARY KEY (id);
-ALTER TABLE anomalies ADD PRIMARY KEY (id);
-ALTER TABLE audit_log ADD PRIMARY KEY (id);
-ALTER TABLE audit_logs ADD PRIMARY KEY (id);
-ALTER TABLE configuration_history ADD PRIMARY KEY (id);
-ALTER TABLE configurations ADD PRIMARY KEY (id);
-ALTER TABLE conn_pairs ADD PRIMARY KEY (id);
-ALTER TABLE conn_used ADD PRIMARY KEY (id);
-ALTER TABLE detection_logs ADD PRIMARY KEY (id);
-ALTER TABLE detection_metrics ADD PRIMARY KEY (id);
-ALTER TABLE detection_rules ADD PRIMARY KEY (id);
-ALTER TABLE device_ip_history ADD PRIMARY KEY (id);
-ALTER TABLE dns_answers ADD PRIMARY KEY (id);
-ALTER TABLE dns_resolution_history ADD PRIMARY KEY (id);
-ALTER TABLE domain_age_cache ADD PRIMARY KEY (id);
-ALTER TABLE exclusion_rules ADD PRIMARY KEY (id);
-ALTER TABLE file_positions ADD PRIMARY KEY (id);
-ALTER TABLE heuristic_detections ADD PRIMARY KEY (id);
-ALTER TABLE model_scalers ADD PRIMARY KEY (id);
-ALTER TABLE network_statistics ADD PRIMARY KEY (id);
-ALTER TABLE notification_configs ADD PRIMARY KEY (id);
-ALTER TABLE oauth2_providers ADD PRIMARY KEY (id);
-ALTER TABLE retrain_jobs ADD PRIMARY KEY (id);
-ALTER TABLE retraining_schedules ADD PRIMARY KEY (id);
-ALTER TABLE rule_parameters ADD PRIMARY KEY (id);
-ALTER TABLE rule_stats ADD PRIMARY KEY (rule_id, scope, wkey, day);
-ALTER TABLE rule_whitelist ADD PRIMARY KEY (rule_id, scope, wkey);
-ALTER TABLE saml_providers ADD PRIMARY KEY (id);
-ALTER TABLE seen_pairs ADD PRIMARY KEY (orig_h, resp_h, resp_p, proto);
-ALTER TABLE smtp_fails ADD PRIMARY KEY (id);
-ALTER TABLE ssh_version_history ADD PRIMARY KEY (id);
-ALTER TABLE ssh_versions ADD PRIMARY KEY (id);
-ALTER TABLE syslog_configs ADD PRIMARY KEY (id);
-ALTER TABLE syslog_deliveries ADD PRIMARY KEY (id);
-ALTER TABLE threat_intel_indicators ADD PRIMARY KEY (id);
-ALTER TABLE thresholds ADD PRIMARY KEY (id);
-ALTER TABLE tls_seen ADD PRIMARY KEY (id);
-ALTER TABLE trained_models ADD PRIMARY KEY (id);
-ALTER TABLE training_logs ADD PRIMARY KEY (id);
-ALTER TABLE users ADD PRIMARY KEY (id);
-ALTER TABLE webhook_configs ADD PRIMARY KEY (id);
-ALTER TABLE webhook_deliveries ADD PRIMARY KEY (id);
-ALTER TABLE whitelist ADD PRIMARY KEY (id);
-ALTER TABLE whitelists ADD PRIMARY KEY (id);
+DO $$ BEGIN
+    ALTER TABLE active_hosts ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE alerts ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE alerts_ml ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE anomalies ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE audit_log ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE audit_logs ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE configuration_history ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE configurations ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE conn_pairs ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE conn_used ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE detection_logs ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE detection_metrics ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE detection_rules ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE device_ip_history ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE dns_answers ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE dns_resolution_history ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE domain_age_cache ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE exclusion_rules ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE file_positions ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE heuristic_detections ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE model_scalers ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE network_statistics ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE notification_configs ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE oauth2_providers ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE retrain_jobs ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE retraining_schedules ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE rule_parameters ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE rule_stats ADD PRIMARY KEY (rule_id, scope, wkey, day);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE rule_whitelist ADD PRIMARY KEY (rule_id, scope, wkey);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE saml_providers ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE seen_pairs ADD PRIMARY KEY (orig_h, resp_h, resp_p, proto);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE smtp_fails ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE ssh_version_history ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE ssh_versions ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE syslog_configs ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE syslog_deliveries ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE threat_intel_indicators ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE thresholds ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE tls_seen ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE trained_models ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE training_logs ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE users ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE webhook_configs ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE webhook_deliveries ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE whitelist ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE whitelists ADD PRIMARY KEY (id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
 -- ================================================================================
 -- UNIQUE CONSTRAINTS
 -- ================================================================================
 
-ALTER TABLE users ADD CONSTRAINT users_username_key UNIQUE (username);
-ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email);
-ALTER TABLE configurations ADD CONSTRAINT configurations_config_key_key UNIQUE (config_key);
-ALTER TABLE detection_rules ADD CONSTRAINT detection_rules_rule_id_key UNIQUE (rule_id);
-ALTER TABLE file_positions ADD CONSTRAINT file_positions_file_path_key UNIQUE (file_path);
-ALTER TABLE domain_age_cache ADD CONSTRAINT domain_age_cache_domain_key UNIQUE (domain);
-ALTER TABLE rule_parameters ADD CONSTRAINT rule_parameters_param_key_key UNIQUE (param_key);
-ALTER TABLE thresholds ADD CONSTRAINT thresholds_threshold_key_key UNIQUE (threshold_key);
+DO $$ BEGIN
+    ALTER TABLE users ADD CONSTRAINT users_username_key UNIQUE (username);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE configurations ADD CONSTRAINT configurations_config_key_key UNIQUE (config_key);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE detection_rules ADD CONSTRAINT detection_rules_rule_id_key UNIQUE (rule_id);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE file_positions ADD CONSTRAINT file_positions_file_path_key UNIQUE (file_path);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE domain_age_cache ADD CONSTRAINT domain_age_cache_domain_key UNIQUE (domain);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE rule_parameters ADD CONSTRAINT rule_parameters_param_key_key UNIQUE (param_key);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
+
+DO $$ BEGIN
+    ALTER TABLE thresholds ADD CONSTRAINT thresholds_threshold_key_key UNIQUE (threshold_key);
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
 -- ================================================================================
 -- INDEXES FOR PERFORMANCE
@@ -793,50 +1024,95 @@ CREATE INDEX IF NOT EXISTS idx_tls_seen_resp_h ON tls_seen(resp_h);
 -- FOREIGN KEY CONSTRAINTS
 -- ================================================================================
 
-ALTER TABLE anomalies ADD CONSTRAINT fk_anomalies_marked_by
-    FOREIGN KEY (marked_by) REFERENCES users(username) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE anomalies ADD CONSTRAINT fk_anomalies_marked_by
+        FOREIGN KEY (marked_by) REFERENCES users(username) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE audit_logs ADD CONSTRAINT fk_audit_logs_user_id
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE audit_logs ADD CONSTRAINT fk_audit_logs_user_id
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE audit_log ADD CONSTRAINT fk_audit_log_user_id
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE audit_log ADD CONSTRAINT fk_audit_log_user_id
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE configuration_history ADD CONSTRAINT fk_configuration_history_changed_by
-    FOREIGN KEY (changed_by) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE configuration_history ADD CONSTRAINT fk_configuration_history_changed_by
+        FOREIGN KEY (changed_by) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE configurations ADD CONSTRAINT fk_configurations_updated_by
-    FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE configurations ADD CONSTRAINT fk_configurations_updated_by
+        FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE detection_rules ADD CONSTRAINT fk_detection_rules_created_by
-    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE detection_rules ADD CONSTRAINT fk_detection_rules_created_by
+        FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE detection_rules ADD CONSTRAINT fk_detection_rules_updated_by
-    FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE detection_rules ADD CONSTRAINT fk_detection_rules_updated_by
+        FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE retrain_jobs ADD CONSTRAINT fk_retrain_jobs_triggered_by
-    FOREIGN KEY (triggered_by) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE retrain_jobs ADD CONSTRAINT fk_retrain_jobs_triggered_by
+        FOREIGN KEY (triggered_by) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE rule_whitelist ADD CONSTRAINT fk_rule_whitelist_created_by
-    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE rule_whitelist ADD CONSTRAINT fk_rule_whitelist_created_by
+        FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE syslog_deliveries ADD CONSTRAINT fk_syslog_deliveries_syslog_config_id
-    FOREIGN KEY (syslog_config_id) REFERENCES syslog_configs(id) ON DELETE CASCADE;
+DO $$ BEGIN
+    ALTER TABLE syslog_deliveries ADD CONSTRAINT fk_syslog_deliveries_syslog_config_id
+        FOREIGN KEY (syslog_config_id) REFERENCES syslog_configs(id) ON DELETE CASCADE;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE syslog_deliveries ADD CONSTRAINT fk_syslog_deliveries_anomaly_id
-    FOREIGN KEY (anomaly_id) REFERENCES anomalies(id) ON DELETE CASCADE;
+DO $$ BEGIN
+    ALTER TABLE syslog_deliveries ADD CONSTRAINT fk_syslog_deliveries_anomaly_id
+        FOREIGN KEY (anomaly_id) REFERENCES anomalies(id) ON DELETE CASCADE;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE webhook_deliveries ADD CONSTRAINT fk_webhook_deliveries_webhook_id
-    FOREIGN KEY (webhook_id) REFERENCES webhook_configs(id) ON DELETE CASCADE;
+DO $$ BEGIN
+    ALTER TABLE webhook_deliveries ADD CONSTRAINT fk_webhook_deliveries_webhook_id
+        FOREIGN KEY (webhook_id) REFERENCES webhook_configs(id) ON DELETE CASCADE;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE webhook_deliveries ADD CONSTRAINT fk_webhook_deliveries_anomaly_id
-    FOREIGN KEY (anomaly_id) REFERENCES anomalies(id) ON DELETE CASCADE;
+DO $$ BEGIN
+    ALTER TABLE webhook_deliveries ADD CONSTRAINT fk_webhook_deliveries_anomaly_id
+        FOREIGN KEY (anomaly_id) REFERENCES anomalies(id) ON DELETE CASCADE;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE whitelists ADD CONSTRAINT fk_whitelists_created_by
-    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE whitelists ADD CONSTRAINT fk_whitelists_created_by
+        FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
-ALTER TABLE whitelist ADD CONSTRAINT fk_whitelist_added_by
-    FOREIGN KEY (added_by) REFERENCES users(id) ON DELETE SET NULL;
+DO $$ BEGIN
+    ALTER TABLE whitelist ADD CONSTRAINT fk_whitelist_added_by
+        FOREIGN KEY (added_by) REFERENCES users(id) ON DELETE SET NULL;
+    EXCEPTION WHEN OTHERS THEN NULL;
+END $$;
 
 -- ================================================================================
 -- VIEWS

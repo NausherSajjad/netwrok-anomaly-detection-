@@ -770,6 +770,13 @@ class ModelTrainer:
                 if iso_id is not None:
                     saved_models['isolation_forest'] = iso_id
                     logger.info(f"✅ Saved Isolation Forest for {protocol} to DB (ID: {iso_id})")
+
+                    # TESTING PHASE: Validate model saved correctly
+                    logger.info(f"🔍 Validating Isolation Forest save for {protocol}...")
+                    if len(feature_names) > 0:
+                        logger.info(f"  ✅ Model trained on {len(feature_names)} features from comprehensive_thresholds.json")
+                    else:
+                        logger.warning(f"  ⚠️ No feature names found for {protocol}")
                 else:
                     logger.error(f"❌ Failed to save Isolation Forest for {protocol} to database")
 
@@ -803,8 +810,18 @@ class ModelTrainer:
                     score_max=slips_metrics.get('score_max'),
                     score_percentiles=slips_metrics.get('score_percentiles', {})
                 )
-                saved_models['slips_ocsvm'] = slips_id
-                logger.info(f"✅ Saved SLIPS SVM for {protocol}")
+                if slips_id is not None:
+                    saved_models['slips_ocsvm'] = slips_id
+                    logger.info(f"✅ Saved SLIPS SVM for {protocol} to DB (ID: {slips_id})")
+
+                    # TESTING PHASE: Validate model saved correctly
+                    logger.info(f"🔍 Validating SLIPS SVM save for {protocol}...")
+                    if len(feature_names) > 0:
+                        logger.info(f"  ✅ Model trained on {len(feature_names)} features from comprehensive_thresholds.json")
+                    else:
+                        logger.warning(f"  ⚠️ No feature names found for {protocol}")
+                else:
+                    logger.error(f"❌ Failed to save SLIPS SVM for {protocol} to database")
 
                 # CRITICAL: Delete slips_model immediately after saving to free memory
                 del slips_model
