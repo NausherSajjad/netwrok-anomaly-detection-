@@ -138,13 +138,16 @@ class PerformanceOptimizer:
         """Optimize memory usage by garbage collection and defragmentation"""
         # Force garbage collection
         gc.collect()
-        
-        # Clear NumPy cache
+
+        # Clear NumPy cache (NumPy 2.x compatible)
         try:
-            np.core._multiarray_umath._clear_floatstatus()
-        except:
+            # Use NumPy 2.x API path
+            import numpy._core._multiarray_umath as np_core
+            np_core._clear_floatstatus()
+        except (ImportError, AttributeError):
+            # Skip if not available (not critical for functionality)
             pass
-        
+
         # Log memory status
         memory = psutil.virtual_memory()
         logger.info(f"💾 Memory Usage: {memory.percent:.1f}% ({memory.used / 1024**3:.1f} GB / {memory.total / 1024**3:.1f} GB)")

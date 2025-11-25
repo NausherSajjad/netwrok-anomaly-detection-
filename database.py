@@ -359,14 +359,16 @@ class Database:
 
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
+                    # Delete old scaler for this protocol (consistent with save_model pattern)
+                    cur.execute("""
+                        DELETE FROM model_scalers WHERE protocol = %s
+                    """, (protocol,))
+
+                    # Insert new scaler
                     cur.execute("""
                         INSERT INTO model_scalers
                         (protocol, scaler_binary, version)
                         VALUES (%s, %s, %s)
-                        ON CONFLICT (protocol) DO UPDATE
-                        SET scaler_binary = EXCLUDED.scaler_binary,
-                            version = EXCLUDED.version,
-                            created_at = CURRENT_TIMESTAMP
                         RETURNING id
                     """, (protocol, psycopg2.Binary(scaler_binary), version))
 

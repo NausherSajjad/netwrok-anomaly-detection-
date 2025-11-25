@@ -207,42 +207,43 @@ class ZeekDataProcessor:
             if self.db:
                 try:
                     all_configs = self.db.load_all_configs()
+
+                    # Merge all threshold configurations
+                    merged_config = {}
                     if all_configs:
-                        # Merge all threshold configurations
-                        merged_config = {}
                         for config_key, config_value in all_configs.items():
                             if config_key.startswith('thresholds_'):
                                 # Remove 'thresholds_' prefix
                                 key = config_key.replace('thresholds_', '')
                                 merged_config[key] = config_value
 
-                        if merged_config:
-                            logger.info(f"✅ Loaded config from DATABASE ({len(merged_config)} sections)")
-                            return merged_config
-                        else:
-                            # =================================================================
-                            # AUTO-MIGRATION: DB is empty, load from JSON file to DB
-                            # This ensures client doesn't need to run separate loader scripts
-                            # One-time migration happens automatically on first run
-                            # =================================================================
-                            logger.info("🔄 Database is empty - Auto-migrating comprehensive_thresholds.json to DB...")
-                            migration_success = self._migrate_json_to_db()
+                    # Check if threshold configs were found
+                    if merged_config:
+                        logger.info(f"✅ Loaded config from DATABASE ({len(merged_config)} sections)")
+                        return merged_config
+                    else:
+                        # =================================================================
+                        # AUTO-MIGRATION: No threshold configs found, migrate from JSON
+                        # This runs when DB is empty OR when only non-threshold configs exist
+                        # =================================================================
+                        logger.info("🔄 No threshold configs in database - Auto-migrating comprehensive_thresholds.json to DB...")
+                        migration_success = self._migrate_json_to_db()
 
-                            if migration_success:
-                                # Now load from DB after migration
-                                all_configs = self.db.load_all_configs()
-                                merged_config = {}
-                                for config_key, config_value in all_configs.items():
-                                    if config_key.startswith('thresholds_'):
-                                        key = config_key.replace('thresholds_', '')
-                                        merged_config[key] = config_value
+                        if migration_success:
+                            # Now load from DB after migration
+                            all_configs = self.db.load_all_configs()
+                            merged_config = {}
+                            for config_key, config_value in all_configs.items():
+                                if config_key.startswith('thresholds_'):
+                                    key = config_key.replace('thresholds_', '')
+                                    merged_config[key] = config_value
 
-                                if merged_config:
-                                    logger.info(f"✅ Auto-migration complete! Loaded {len(merged_config)} config sections from DB")
-                                    return merged_config
+                            if merged_config:
+                                logger.info(f"✅ Auto-migration complete! Loaded {len(merged_config)} config sections from DB")
+                                return merged_config
 
-                            # If migration failed, fall back to file
-                            logger.warning("⚠️ Auto-migration failed, falling back to file")
+                        # If migration failed, fall back to file
+                        logger.warning("⚠️ Auto-migration failed, falling back to file")
 
                 except Exception as db_error:
                     logger.warning(f"⚠️ Could not load config from database: {db_error}, falling back to file")
@@ -2208,10 +2209,13 @@ class ZeekDataProcessor:
             if not df.empty:
                 # Extract features from chunk
                 features, feature_names = self.extract_robust_features(df, protocol)
-                
+
+                # Initialize chunk_limit to 0 in case no features are extracted
+                chunk_limit = 0
+
                 if features.size > 0:
                     # Limit samples from this chunk
-                    chunk_limit = min(features.shape[0], 
+                    chunk_limit = min(features.shape[0],
                             max_total_samples - samples_processed - file_samples,
                                     samples_per_file - file_samples)
                     
