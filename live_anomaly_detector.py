@@ -28,8 +28,14 @@ from datetime import datetime, timedelta, timezone
 import threading
 import gzip
 import re
-import yaml, sqlite3, ipaddress, hashlib
+from dotenv import load_dotenv
+from reputation_checker import get_reputation_checker
+from behavior_baselines import get_baseline_tracker
+import yaml, ipaddress
 from joblib import load as joblib_load
+
+# Load environment variables from .env file (for API keys)
+load_dotenv()
 
 # ✅ Setup logging first before any other imports that might use it
 logging.basicConfig(
@@ -57,25 +63,96 @@ def utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 class YAMLRulesEngine:
     """
-    Lädt rules.yaml, wendet Row- und Builtin-Regeln pro Protokoll an und pflegt eine kleine SQLite-State-DB,
-    um Korrelationen/History-abhängige Use-Cases zu erkennen (DNS<->Conn, Reconnects, Ports, SSH-Versionen, SMTP-Fails).
+    ========================================
+    ENHANCED YAML RULES ENGINE WITH DATABASE INTEGRATION
+    ========================================
+
+    Loads detection rules from PostgreSQL database first, falls back to rules.yaml if DB is empty.
+    Applies Row-based and Builtin detection rules per protocol and maintains state tracking
+    for correlation-based detections (DNS<->Conn, Reconnects, Ports, SSH Versions, SMTP Fails).
+
+    Features:
+    - 30+ detection techniques for network anomalies
+    - Database-first rule loading with YAML fallback
+    - SQLite state database for fast correlation queries
+    - Auto-whitelist based on frequency and age
+    - Severity-based alert management
     """
     def __init__(self, rules_path: str, state_db_path: str = "live_state.sqlite"):
-        with open(rules_path, "r", encoding="utf-8") as fh:
-            self.cfg = yaml.safe_load(fh) or {}
+        # ========================================
+        # STEP 1: Load rules from PostgreSQL database (if available)
+        # If detection_rules table is empty, load from rules.yaml and populate DB
+        # ========================================
+        logger.info("📋 Initializing YAMLRulesEngine with database integration...")
+
+        self.cfg = None
+        rules_loaded_from_db = False
+
+        # Try loading from PostgreSQL first
+        if DB_AVAILABLE:
+            try:
+                logger.info("🔍 Checking PostgreSQL database for detection rules...")
+                db = get_db()
+                with db.get_connection() as conn:
+                    with conn.cursor() as cur:
+                        # Check if detection_rules table has any rules
+                        cur.execute("SELECT COUNT(*) FROM detection_rules WHERE enabled = TRUE")
+                        rule_count = cur.fetchone()[0]
+
+                        if rule_count > 0:
+                            logger.info(f"✅ Found {rule_count} active rules in database, loading...")
+                            self.cfg = self._load_rules_from_database(db)
+                            rules_loaded_from_db = True
+                        else:
+                            logger.warning("⚠️ No rules found in database, will load from YAML and populate DB")
+            except Exception as e:
+                logger.warning(f"⚠️ Could not load rules from database: {e}")
+                logger.warning("⚠️ Falling back to rules.yaml")
+
+        # Fallback: Load from rules.yaml
+        if not rules_loaded_from_db:
+            logger.info(f"📄 Loading rules from YAML file: {rules_path}")
+            with open(rules_path, "r", encoding="utf-8") as fh:
+                self.cfg = yaml.safe_load(fh) or {}
+
+        # ✅ FIX: Set params and rules BEFORE populating database
         self.params = self.cfg.get("params", {})
         self.rules  = self.cfg.get("rules", [])
 
+        # If database is available and rules were loaded from YAML, populate PostgreSQL
+        if not rules_loaded_from_db and DB_AVAILABLE:
+            try:
+                logger.info("💾 Populating database with rules from YAML...")
+                self._populate_database_from_yaml(get_db())
+                logger.info("✅ Database populated with detection rules")
+            except Exception as e:
+                logger.error(f"❌ Failed to populate database: {e}")
+
+        logger.info(f"📊 Loaded {len(self.rules)} detection rules with {len(self.params)} parameters")
+
+        # Parse local network CIDRs for private IP detection
         self.local_cidrs = [ipaddress.ip_network(c, strict=False)
                             for c in self.params.get("local_cidrs", [])]
+        logger.info(f"🌐 Configured {len(self.local_cidrs)} local network CIDRs")
 
-        self.db = sqlite3.connect(state_db_path)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=NORMAL")  # statt FULL
-        self.db.execute("PRAGMA temp_store=MEMORY")
-        self.db.execute("PRAGMA cache_size=-20000000")  # ~20 GB Cache
-        self.db.commit()
-        self._init_state()
+        # ========================================
+        # STEP 2: Initialize PostgreSQL connection for state tracking
+        # ========================================
+        logger.info("🗄️ Connecting to PostgreSQL for state tracking...")
+        self.use_postgres = DB_AVAILABLE
+
+        if self.use_postgres:
+            try:
+                self.pg_db = get_db()
+                logger.info("✅ YAMLRulesEngine connected to PostgreSQL")
+            except Exception as e:
+                logger.error(f"❌ PostgreSQL connection failed: {e}")
+                raise RuntimeError("PostgreSQL connection required for YAMLRulesEngine") from e
+        else:
+            logger.error("❌ PostgreSQL database module not available")
+            raise RuntimeError("PostgreSQL connection required for YAMLRulesEngine")
+
+        logger.info("✅ YAMLRulesEngine initialization complete")
         
     def _expand(o):
         if isinstance(o, dict):
@@ -87,101 +164,324 @@ class YAMLRulesEngine:
             if m:
                 return self.params.get(m.group(1))
         return o
-    
-    
-    # ---------- State-DB ----------
-    def _init_state(self):
-        cur = self.db.cursor()
 
-        # Check if dns_answers table exists and needs migration
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='dns_answers'")
-        table_exists = cur.fetchone() is not None
 
-        if table_exists:
-            # Check if dns_request column exists
-            cur.execute("PRAGMA table_info(dns_answers)")
-            columns = [row[1] for row in cur.fetchall()]
-            if 'dns_request' not in columns:
-                # Migrate: Add dns_request column to existing table
-                logger.warning("⚠️ Migrating dns_answers table: adding dns_request column")
-                cur.execute("ALTER TABLE dns_answers ADD COLUMN dns_request TEXT")
-                logger.info("✅ dns_answers table migrated successfully")
+    # ---------- PostgreSQL State Tracking ----------
+    # All state tracking now uses PostgreSQL tables defined in NDR_DATABASE_SCHEMA_CLEAN.sql
+    # Tables: dns_answers, conn_used, conn_pairs, ssh_versions, smtp_fails,
+    #         alerts, rule_stats, rule_whitelist, tls_seen, seen_pairs
 
-        # DNS answers: wer (orig_h) hat welche Domain (dns_request) aufgelöst zu welcher IP (answer_ip), wann
-        cur.execute("""CREATE TABLE IF NOT EXISTS dns_answers(
-            orig_h TEXT, dns_request TEXT, answer_ip TEXT, ts REAL
-        )""")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_dns ON dns_answers(orig_h, answer_ip)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_dns_request ON dns_answers(dns_request)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_dns_ts ON dns_answers(ts)")
+    def _get_pg_connection(self):
+        """Get PostgreSQL connection context manager"""
+        return self.pg_db.get_connection()
 
-        # CONN used IPs: wer (orig_h) hat welche IP kontaktiert, wann, port
-        cur.execute("""CREATE TABLE IF NOT EXISTS conn_used(
-            orig_h TEXT, resp_ip TEXT, resp_p INTEGER, ts REAL
-        )""")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_conn ON conn_used(orig_h, resp_ip)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_conn_ts ON conn_used(ts)")
+    def _execute_pg(self, query: str, params: tuple = None):
+        """Execute PostgreSQL query and return cursor"""
+        with self._get_pg_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(query, params or ())
+                conn.commit()
+                return cur
 
-        # Reconnects/Multi-Ports (rolling window pro Paar)
-        cur.execute("""CREATE TABLE IF NOT EXISTS conn_pairs(
-            orig_h TEXT, resp_h TEXT, resp_p INTEGER, ts REAL
-        )""")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_pairs ON conn_pairs(orig_h, resp_h)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_pairs_ts ON conn_pairs(ts)")
+    def _fetch_pg(self, query: str, params: tuple = None):
+        """Execute PostgreSQL query and fetch all results"""
+        with self._get_pg_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(query, params or ())
+                return cur.fetchall()
 
-        # SSH Versionen
-        cur.execute("""CREATE TABLE IF NOT EXISTS ssh_versions(
-            host TEXT, peer TEXT, version TEXT, first_seen REAL, last_seen REAL
-        )""")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_ssh ON ssh_versions(host, peer)")
+    def _fetch_one_pg(self, query: str, params: tuple = None):
+        """Execute PostgreSQL query and fetch one result"""
+        with self._get_pg_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(query, params or ())
+                return cur.fetchone()
 
-        # SMTP Fails (rolling counts)
-        cur.execute("""CREATE TABLE IF NOT EXISTS smtp_fails(
-            orig_h TEXT, resp_h TEXT, ts REAL
-        )""")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_smtp ON smtp_fails(orig_h, resp_h)")
-        # Alerts (persistente Alarme)
-        cur.execute("""CREATE TABLE IF NOT EXISTS alerts(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts REAL,
-            protocol TEXT,
-            rule_id TEXT,
-            severity TEXT,
-            orig_h TEXT, resp_h TEXT, resp_p INTEGER,
-            extra_json TEXT,
-            is_whitelisted INTEGER DEFAULT 0,
-            source TEXT              -- 'training' oder 'live'
-        )""")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_alerts_rule ON alerts(rule_id, ts)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_alerts_pair ON alerts(orig_h, resp_h, resp_p)")
+    # ========================================
+    # DATABASE INTEGRATION METHODS
+    # Load/save detection rules from/to PostgreSQL
+    # ========================================
 
-        # Rule-Statistik (pro Tag für Auto-Whitelist)
-        cur.execute("""CREATE TABLE IF NOT EXISTS rule_stats(
-            rule_id TEXT, scope TEXT, wkey TEXT, day TEXT, hits INTEGER,
-            PRIMARY KEY(rule_id, scope, wkey, day)
-        )""")
+    def _load_rules_from_database(self, db) -> dict:
+        """
+        DETECTION TECHNIQUE: Load all enabled detection rules from PostgreSQL database
 
-        # Whitelist
-        cur.execute("""CREATE TABLE IF NOT EXISTS rule_whitelist(
-            rule_id TEXT, scope TEXT, wkey TEXT,
-            created_ts REAL, expires_ts REAL, hits INTEGER,
-            PRIMARY KEY(rule_id, scope, wkey)
-        )""")
-        
-        # TLS Seen: (orig_h, resp_h, resp_p, ts)
-        cur.execute("""CREATE TABLE IF NOT EXISTS tls_seen(
-            orig_h TEXT, resp_h TEXT, resp_p INTEGER, ts REAL
-        )""")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_tls_pair  ON tls_seen(orig_h, resp_h)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_tls_ts    ON tls_seen(ts)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_tls_port  ON tls_seen(resp_p)")
-        
-        cur.execute("""CREATE TABLE IF NOT EXISTS seen_pairs(
-          orig_h TEXT, resp_h TEXT, resp_p INTEGER, proto TEXT, first_seen REAL,
-          PRIMARY KEY(orig_h, resp_h, resp_p, proto)
-        )""")
+        This method loads rules from detection_rules table and converts them to
+        the same format as rules.yaml for compatibility with existing processing logic.
 
-        self.db.commit()
+        Returns:
+            dict: Configuration with 'params' and 'rules' keys
+        """
+        logger.info("🔄 Loading rules from PostgreSQL database...")
+        cfg = {"params": {}, "rules": []}
+
+        with db.get_connection() as conn:
+            with conn.cursor() as cur:
+                # Load all enabled detection rules
+                cur.execute("""
+                    SELECT rule_id, rule_name, protocol, rule_type, description,
+                           conditions, severity, whitelist_scope, enabled
+                    FROM detection_rules
+                    WHERE enabled = TRUE
+                    ORDER BY rule_id
+                """)
+                rows = cur.fetchall()
+
+                for row in rows:
+                    rule_id, rule_name, protocol, rule_type, description, conditions_json, severity, whitelist_scope, enabled = row
+
+                    # Handle conditions - psycopg2 auto-deserializes JSONB
+                    # Can be: dict, list, or string that needs parsing
+                    if isinstance(conditions_json, (dict, list)):
+                        # Already parsed by psycopg2
+                        conditions = conditions_json
+                    elif isinstance(conditions_json, str):
+                        # String - needs JSON parsing
+                        conditions = json.loads(conditions_json) if conditions_json else {}
+                    else:
+                        # None or other
+                        conditions = {}
+
+                    rule = {
+                        "id": rule_id,
+                        "enabled": enabled,
+                        "type": rule_type,
+                        "protocols": [protocol] if protocol else [],
+                        "severity": severity or "medium",
+                        "whitelist_scope": whitelist_scope or "pair_proto"
+                    }
+
+                    # Handle different conditions formats
+                    if rule_type == "row":
+                        if isinstance(conditions, list):
+                            # conditions is directly the "where" array
+                            rule["where"] = conditions
+                        elif isinstance(conditions, dict) and "where" in conditions:
+                            # conditions has a "where" key
+                            rule["where"] = conditions["where"]
+                    elif rule_type == "builtin":
+                        if isinstance(conditions, dict) and "name" in conditions:
+                            rule["name"] = conditions["name"]
+                        elif isinstance(conditions, str):
+                            # conditions is directly the name
+                            rule["name"] = conditions
+
+                    cfg["rules"].append(rule)
+
+                # Set default params (these could be stored in a params table later)
+                cfg["params"] = {
+                    "state_window_hours": 48,
+                    "dns_window_hours": 24,
+                    "local_cidrs": ["10.0.0.0/18", "192.168.10.0/24", "172.16.0.0/18"],
+                    "known_ports": [53, 80, 123, 443, 22, 25, 110, 143, 995, 993],
+                    "exfil_min_total_bytes": 50000000,
+                    "dns_txt_entropy_gt": 4.2
+                }
+
+        logger.info(f"✅ Loaded {len(cfg['rules'])} rules from database")
+        return cfg
+
+    def _populate_database_from_yaml(self, db):
+        """
+        Populate PostgreSQL detection_rules table from rules.yaml
+
+        This is a one-time operation when the database is empty.
+        Converts YAML rules to database format.
+        """
+        logger.info("💾 Populating PostgreSQL from YAML rules...")
+
+        with db.get_connection() as conn:
+            with conn.cursor() as cur:
+                for rule in self.rules:
+                    rule_id = rule.get("id")
+                    rule_type = rule.get("type", "row")
+                    protocols = rule.get("protocols", [])
+                    protocol = protocols[0] if protocols else None
+
+                    conditions = {}
+                    if rule_type == "row" and "where" in rule:
+                        conditions["where"] = rule["where"]
+                    elif rule_type == "builtin" and "name" in rule:
+                        conditions["name"] = rule["name"]
+
+                    cur.execute("""
+                        INSERT INTO detection_rules
+                        (rule_id, rule_name, protocol, rule_type, description, conditions, severity, whitelist_scope, enabled)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (rule_id) DO UPDATE SET
+                            enabled = EXCLUDED.enabled,
+                            updated_at = CURRENT_TIMESTAMP
+                    """, (rule_id, rule_id, protocol, rule_type,
+                          f"{rule_type} rule for {protocol}",
+                          json.dumps(conditions),
+                          rule.get("severity", "medium"),
+                          rule.get("whitelist_scope", "pair_proto"),
+                          rule.get("enabled", True)))
+
+                conn.commit()
+                logger.info(f"✅ Populated {len(self.rules)} rules into database")
+
+    def _save_to_seen_pairs_postgres(self, orig_h: str, resp_h: str, resp_p: int, proto: str, first_seen_ts: float):
+        """
+        POSTGRESQL INTEGRATION: Save connection pair to seen_pairs table
+
+        Research: Zero-day connection detection (Bhuyan et al. 2014)
+        Tracks first-seen connection pairs (source -> destination:port) for baseline establishment.
+
+        Args:
+            orig_h: Source IP address
+            resp_h: Destination IP address
+            resp_p: Destination port
+            proto: Protocol (tcp/udp/icmp)
+            first_seen_ts: Unix timestamp of first observation
+        """
+        if not DB_AVAILABLE:
+            return
+
+        try:
+            db = get_db()
+            with db.get_connection() as conn:
+                with conn.cursor() as cur:
+                    # Insert into seen_pairs table (PRIMARY KEY: orig_h, resp_h, resp_p, proto)
+                    cur.execute("""
+                        INSERT INTO seen_pairs (orig_h, resp_h, resp_p, proto, first_seen, last_seen, connection_count)
+                        VALUES (%s, %s, %s, %s, to_timestamp(%s), to_timestamp(%s), 1)
+                        ON CONFLICT (orig_h, resp_h, resp_p, proto) DO UPDATE SET
+                            last_seen = to_timestamp(%s),
+                            connection_count = seen_pairs.connection_count + 1
+                    """, (orig_h, resp_h, resp_p, proto, first_seen_ts, first_seen_ts, first_seen_ts))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to save to seen_pairs: {e}")
+
+    def _save_to_active_hosts_postgres(self, ip_address: str, proto: str, port: int, ts: float):
+        """
+        POSTGRESQL INTEGRATION: Save individual host to active_hosts table for inventory
+
+        Maintains host inventory for frontend display. Tracks individual IP addresses
+        with their protocols and ports used.
+
+        Args:
+            ip_address: IP address of the host
+            proto: Protocol (tcp/udp/icmp)
+            port: Port number
+            ts: Unix timestamp of observation
+        """
+        if not DB_AVAILABLE:
+            return
+
+        try:
+            db = get_db()
+            with db.get_connection() as conn:
+                with conn.cursor() as cur:
+                    # Check if host exists
+                    cur.execute("SELECT protocols_used, ports_used FROM active_hosts WHERE ip_address = %s", (ip_address,))
+                    row = cur.fetchone()
+
+                    if row:
+                        # Update existing host: add protocol and port to JSONB arrays
+                        protocols_used, ports_used = row
+                        protocols_used = protocols_used or []
+                        ports_used = ports_used or []
+
+                        if proto not in protocols_used:
+                            protocols_used.append(proto)
+                        if port not in ports_used:
+                            ports_used.append(port)
+
+                        cur.execute("""
+                            UPDATE active_hosts
+                            SET last_seen = to_timestamp(%s),
+                                connection_count = connection_count + 1,
+                                protocols_used = %s::jsonb,
+                                ports_used = %s::jsonb,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE ip_address = %s
+                        """, (ts, json.dumps(protocols_used), json.dumps(ports_used), ip_address))
+                    else:
+                        # Insert new host
+                        cur.execute("""
+                            INSERT INTO active_hosts (ip_address, first_seen, last_seen, connection_count, protocols_used, ports_used)
+                            VALUES (%s, to_timestamp(%s), to_timestamp(%s), 1, %s::jsonb, %s::jsonb)
+                        """, (ip_address, ts, ts, json.dumps([proto]), json.dumps([port])))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to save to active_hosts: {e}")
+
+    def _save_to_dns_resolution_history_postgres(self, source_ip: str, query: str, resolved_ip: str, ts: float):
+        """
+        POSTGRESQL INTEGRATION: Save DNS resolution to dns_resolution_history table
+
+        Research: DNS tunneling detection (Nadler et al. 2013)
+        Tracks which hosts resolved which domains to which IPs for correlation with connections.
+
+        Args:
+            source_ip: Source IP that made the DNS query
+            query: DNS query (domain name)
+            resolved_ip: Resolved IP address
+            ts: Unix timestamp of resolution
+        """
+        if not DB_AVAILABLE:
+            return
+
+        try:
+            db = get_db()
+            with db.get_connection() as conn:
+                with conn.cursor() as cur:
+                    # Check if entry exists (no unique constraint)
+                    cur.execute("""
+                        SELECT id, resolution_count FROM dns_resolution_history
+                        WHERE source_ip = %s AND query = %s AND resolved_ip = %s
+                        ORDER BY last_resolved DESC LIMIT 1
+                    """, (source_ip, query, resolved_ip))
+                    existing = cur.fetchone()
+
+                    if existing:
+                        # Update existing entry
+                        cur.execute("""
+                            UPDATE dns_resolution_history
+                            SET last_resolved = to_timestamp(%s),
+                                resolution_count = resolution_count + 1,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE id = %s
+                        """, (ts, existing[0]))
+                    else:
+                        # Insert new entry
+                        cur.execute("""
+                            INSERT INTO dns_resolution_history (source_ip, query, resolved_ip, first_resolved, last_resolved, resolution_count)
+                            VALUES (%s, %s, %s, to_timestamp(%s), to_timestamp(%s), 1)
+                        """, (source_ip, query, resolved_ip, ts, ts))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to save to dns_resolution_history: {e}")
+
+    def _save_to_dns_answers_postgres(self, orig_h: str, dns_request: str, answer_ip: str, ts: float, qtype: str = None):
+        """
+        POSTGRESQL INTEGRATION: Save DNS answer to dns_answers table
+
+        Stores all DNS query-answer pairs for historical analysis.
+
+        Args:
+            orig_h: Source IP that made the DNS query
+            dns_request: DNS query (domain name)
+            answer_ip: Resolved IP address
+            ts: Unix timestamp of resolution
+            qtype: DNS query type (A, AAAA, PTR, etc.)
+        """
+        if not DB_AVAILABLE:
+            return
+
+        try:
+            db = get_db()
+            with db.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO dns_answers (orig_h, dns_request, answer_ip, ts, qtype)
+                        VALUES (%s, %s, %s, to_timestamp(%s), %s)
+                    """, (orig_h, dns_request, answer_ip, ts, qtype))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to save to dns_answers: {e}")
 
     # ---------- Helpers ----------
     @staticmethod
@@ -190,12 +490,25 @@ class YAMLRulesEngine:
         return datetime.now(timezone.utc).timestamp()
 
     def _insert_alert(self, protocol, rule_id, severity, orig_h, resp_h, resp_p, source, ts_value=None, is_whitelisted=0):
+        """
+        Insert alert into PostgreSQL alerts table
+
+        This tracks all rule-based detections for correlation and reporting.
+        """
         now = ts_value if ts_value is not None else self._now_ts()
-        cur = self.db.cursor()
-        cur.execute("""INSERT INTO alerts(ts, protocol, rule_id, severity, orig_h, resp_h, resp_p, extra_json, is_whitelisted, source)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (now, protocol, rule_id, severity, orig_h, resp_h, resp_p, None, is_whitelisted, source))
-        self.db.commit()
+
+        # Save to PostgreSQL alerts table
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO alerts (ts, protocol, rule_id, severity, orig_h, resp_h, resp_p, extra_json, is_whitelisted, source)
+                        VALUES (to_timestamp(%s), %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """, (now, protocol, rule_id, severity, orig_h, resp_h, resp_p, None, is_whitelisted, source))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to save alert to PostgreSQL: {e}")
+            raise
 
     @staticmethod
     def _is_ip(s: str) -> bool:
@@ -236,16 +549,21 @@ class YAMLRulesEngine:
         if df is None or df.empty:
             return
 
-        src = getattr(self, "_current_source", "live")
+        try:
+            src = getattr(self, "_current_source", "live")
 
-        # Spalten beziehen und typenrobust casten
-        oh = df.get("id.orig_h"); rh = df.get("id.resp_h")
-        rp = pd.to_numeric(df.get("id.resp_p", df.get("resp_p", None)), errors="coerce").fillna(-1).astype(int)
-        pr = df.get("proto").astype(str).str.lower() if df.get("proto") is not None else None
-        ts = pd.to_numeric(df.get("ts", None), errors="coerce")
+            # Spalten beziehen und typenrobust casten
+            oh = df.get("id.orig_h"); rh = df.get("id.resp_h")
+            rp = pd.to_numeric(df.get("id.resp_p", df.get("resp_p", None)), errors="coerce").fillna(-1).astype(int)
+            pr = df.get("proto").astype(str).str.lower() if df.get("proto") is not None else None
+            ts = pd.to_numeric(df.get("ts", None), errors="coerce")
 
-        if oh is None or rh is None or pr is None:
-            return
+            if oh is None or rh is None or pr is None:
+                return
+        except Exception as e:
+            logger.error(f"❌ Error in _update_state_conn column setup: {e}")
+            logger.exception("Full traceback:")
+            raise
 
         # nur lokale Clients? (optional)
         mask = oh.notna() & rh.notna()
@@ -275,46 +593,84 @@ class YAMLRulesEngine:
         if sub.empty:
             return
 
-        cur = self.db.cursor()
-
-        # 1) Einmalige Upserts: Alles in seen_pairs (INSERT OR IGNORE)
+        # 1) POSTGRESQL: Upsert all connection pairs into seen_pairs table
         rows = list(sub[["orig_h","resp_h","resp_p","proto","ts"]].itertuples(index=False, name=None))
-        cur.executemany(
-            "INSERT OR IGNORE INTO seen_pairs(orig_h, resp_h, resp_p, proto, first_seen) VALUES (?,?,?,?,?)",
-            rows
-        )
 
-        # 2) Nur im LIVE-Modus: NEUE Keys effizient bestimmen (temp table + LEFT JOIN)
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    # Batch insert/update connection pairs
+                    for o, r, p, proto, t in rows:
+                        cur.execute("""
+                            INSERT INTO seen_pairs (orig_h, resp_h, resp_p, proto, first_seen, last_seen, connection_count)
+                            VALUES (%s, %s, %s, %s, to_timestamp(%s), to_timestamp(%s), 1)
+                            ON CONFLICT (orig_h, resp_h, resp_p, proto) DO UPDATE SET
+                                last_seen = to_timestamp(%s),
+                                connection_count = seen_pairs.connection_count + 1
+                        """, (o, r, int(p), proto, float(t), float(t), float(t)))
+
+                        # Save both IPs to active_hosts (host inventory)
+                        self._save_to_active_hosts_postgres(o, proto, int(p), float(t))
+                        self._save_to_active_hosts_postgres(r, proto, int(p), float(t))
+
+                    conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Error saving connection pairs to PostgreSQL: {e}")
+            logger.exception("Full traceback:")
+            raise
+
+        # 2) LIVE MODE: Find NEW connection pairs and generate first-seen alerts
         if src == "live":
-            cur.execute("DROP TABLE IF EXISTS temp_newkeys")
-            cur.execute("""CREATE TEMP TABLE temp_newkeys(
-                orig_h TEXT, resp_h TEXT, resp_p INTEGER, proto TEXT, ts REAL
-            ) WITHOUT ROWID""")
+            try:
+                with self._get_pg_connection() as conn:
+                    with conn.cursor() as cur:
+                        # Create temporary table for new connections (PostgreSQL temp table)
+                        cur.execute("DROP TABLE IF EXISTS temp_newkeys")
+                        cur.execute("""CREATE TEMP TABLE temp_newkeys(
+                            orig_h INET, resp_h INET, resp_p INTEGER, proto VARCHAR(10), ts DOUBLE PRECISION,
+                            PRIMARY KEY (orig_h, resp_h, resp_p, proto)
+                        )""")
 
-            uniq = sub.drop_duplicates(subset=["orig_h","resp_h","resp_p","proto"])
-            cur.executemany(
-                "INSERT INTO temp_newkeys(orig_h, resp_h, resp_p, proto, ts) VALUES (?,?,?,?,?)",
-                list(uniq[["orig_h","resp_h","resp_p","proto","ts"]].itertuples(index=False, name=None))
-            )
+                        # Insert unique connection pairs into temp table
+                        uniq = sub.drop_duplicates(subset=["orig_h","resp_h","resp_p","proto"])
+                        for o, r, p, proto, t in uniq[["orig_h","resp_h","resp_p","proto","ts"]].itertuples(index=False, name=None):
+                            cur.execute(
+                                "INSERT INTO temp_newkeys(orig_h, resp_h, resp_p, proto, ts) VALUES (%s, %s, %s, %s, %s)",
+                                (o, r, int(p), proto, float(t))
+                            )
 
-            # keys, die in seen_pairs noch nicht existieren
-            cur.execute("""
-                SELECT t.orig_h, t.resp_h, t.resp_p, t.proto, MIN(t.ts)
-                FROM temp_newkeys t
-                LEFT JOIN seen_pairs s
-                  ON s.orig_h=t.orig_h AND s.resp_h=t.resp_h AND s.resp_p=t.resp_p AND s.proto=t.proto
-                WHERE s.orig_h IS NULL
-                GROUP BY t.orig_h, t.resp_h, t.resp_p, t.proto
-            """)
-            new_rows = cur.fetchall()
+                        # Find connections that don't exist in seen_pairs (NEW connections)
+                        cur.execute("""
+                            SELECT t.orig_h, t.resp_h, t.resp_p, t.proto, MIN(t.ts)
+                            FROM temp_newkeys t
+                            LEFT JOIN seen_pairs s
+                              ON s.orig_h=t.orig_h AND s.resp_h=t.resp_h AND s.resp_p=t.resp_p AND s.proto=t.proto
+                            WHERE s.orig_h IS NULL
+                            GROUP BY t.orig_h, t.resp_h, t.resp_p, t.proto
+                        """)
+                        new_rows = cur.fetchall()
 
-            for o, r, p, proto, t in new_rows:
-                self._insert_alert(protocol="conn", rule_id="first_seen_pair", severity="low",
-                                   orig_h=o, resp_h=r, resp_p=int(p), source="live", ts_value=float(t), is_whitelisted=0)
+                        # Generate first-seen alerts for new connections
+                        for o, r, p, proto, t in new_rows:
+                            try:
+                                self._insert_alert(protocol="conn", rule_id="first_seen_pair", severity="low",
+                                                   orig_h=str(o), resp_h=str(r), resp_p=int(p), source="live",
+                                                   ts_value=float(t), is_whitelisted=0)
+                            except Exception as e:
+                                logger.error(f"❌ Error inserting first_seen_pair alert: {e}")
+                                logger.error(f"  Data: orig_h={o}, resp_h={r}, resp_p={p} (type={type(p)}), proto={proto}, ts={t}")
+                                logger.exception("Full traceback:")
+                                # Continue processing other rows
+                                pass
 
-            cur.execute("DROP TABLE IF EXISTS temp_newkeys")
+                        # Clean up temp table
+                        cur.execute("DROP TABLE IF EXISTS temp_newkeys")
+                        conn.commit()
 
-        self.db.commit()
+            except Exception as e:
+                logger.error(f"❌ Error in first-seen detection: {e}")
+                logger.exception("Full traceback:")
+                # Don't raise - continue execution
 
     
     def _whitelist_key(self, rule: dict, row: pd.Series) -> tuple[str, str, str]:
@@ -348,45 +704,62 @@ class YAMLRulesEngine:
             wkey = f"{val('id.orig_h')}->{val('id.resp_h')}|{val('id.resp_p')}"  # fallback
         return rid, scope, wkey
 
-    def _persist_alerts(self, protocol: str, hits: pd.DataFrame, rule_lookup: dict, source: str):
+    def _persist_alerts(self, protocol: str, hits: pd.DataFrame, source: str):
         if hits is None or hits.empty:
             return
-        cur = self.db.cursor()
+
         now = self._now_ts()
-        day = datetime.utcfromtimestamp(now).strftime("%Y-%m-%d")
+        day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
 
-        # Einträge speichern + Stats zählen
-        for i, row in hits.iterrows():
-            rid = row.get("rule", "rule")
-            rule = rule_lookup.get(rid, {})
-            severity = rule.get("severity", "low")
-            orig_h = str(row.get("id.orig_h", row.get("orig_h", "")) or "")
-            resp_h = str(row.get("id.resp_h", row.get("resp_h", "")) or "")
-            resp_p = row.get("id.resp_p", row.get("resp_p", None))
-            resp_p = int(resp_p) if pd.notna(resp_p) else None
+        # Build rule_lookup from self.rules
+        rule_lookup = {r.get("id", r.get("name")): r for r in self.rules}
 
-            # WL-Key
-            r_id, scope, wkey = self._whitelist_key(rule, row)
-            # ist whitelisted?
-            cur.execute("""SELECT 1 FROM rule_whitelist
-                           WHERE rule_id=? AND scope=? AND wkey=? AND expires_ts>=? LIMIT 1""",
-                        (r_id, scope, wkey, now))
-            is_wl = 1 if (cur.fetchone() is not None) else 0
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    # Process each alert/detection
+                    for i, row in hits.iterrows():
+                        rid = row.get("rule", "rule")
+                        rule = rule_lookup.get(rid, {})
+                        severity = rule.get("severity", "low")
+                        orig_h = str(row.get("id.orig_h", row.get("orig_h", "")) or "")
+                        resp_h = str(row.get("id.resp_h", row.get("resp_h", "")) or "")
+                        resp_p = row.get("id.resp_p", row.get("resp_p", None))
+                        resp_p = int(resp_p) if pd.notna(resp_p) else None
 
-            # Alert speichern
-            cur.execute("""INSERT INTO alerts(ts, protocol, rule_id, severity, orig_h, resp_h, resp_p, extra_json, is_whitelisted, source)
-                           VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                        (now, protocol, rid, severity, orig_h, resp_h, resp_p, None, is_wl, source))
+                        # Generate whitelist key
+                        r_id, scope, wkey = self._whitelist_key(rule, row)
 
-            # Stats hochzählen (für Auto-WL nur im Training relevant)
-            if source == "training":
-                cur.execute("""INSERT INTO rule_stats(rule_id, scope, wkey, day, hits)
-                               VALUES (?,?,?,?,1) 
-                               ON CONFLICT(rule_id, scope, wkey, day) DO UPDATE SET hits=rule_stats.hits+1""",
-                            (r_id, scope, wkey, day))
-        self.db.commit()
+                        # Check if whitelisted (PostgreSQL)
+                        cur.execute("""SELECT 1 FROM rule_whitelist
+                                       WHERE rule_id=%s AND scope=%s AND wkey=%s AND expires_ts>=to_timestamp(%s) LIMIT 1""",
+                                    (r_id, scope, wkey, now))
+                        is_wl = 1 if (cur.fetchone() is not None) else 0
 
-        # Auto-Whitelist befördern (nur Training)
+                        # Save alert to PostgreSQL
+                        cur.execute("""
+                            INSERT INTO alerts (ts, protocol, rule_id, severity, orig_h, resp_h, resp_p, extra_json, is_whitelisted, source)
+                            VALUES (to_timestamp(%s), %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """, (now, protocol, rid, severity, orig_h, resp_h, resp_p, None, is_wl, source))
+
+                        # Update rule statistics (for Auto-Whitelist) - only during training
+                        if source == "training":
+                            cur.execute("""
+                                INSERT INTO rule_stats (rule_id, scope, wkey, day, hits)
+                                VALUES (%s, %s, %s, %s, 1)
+                                ON CONFLICT (rule_id, scope, wkey, day) DO UPDATE SET
+                                    hits = rule_stats.hits + 1,
+                                    updated_at = CURRENT_TIMESTAMP
+                            """, (r_id, scope, wkey, day))
+
+                    conn.commit()
+
+        except Exception as e:
+            logger.error(f"❌ Failed to persist alerts to PostgreSQL: {e}")
+            logger.exception("Full traceback:")
+            raise
+
+        # Auto-Whitelist promotion (only during training)
         if source == "training" and self.params.get("whitelist", {}).get("enable_auto", True):
             self._promote_whitelist(rule_lookup)
 
@@ -424,19 +797,29 @@ class YAMLRulesEngine:
         tmin = float(sub["ts"].min()) - window_s
         tmax = float(sub["ts"].max()) + window_s
 
-        cur = self.db.cursor()
-        # hole alle TLS-Hits im Fenster (nur Port 443)
-        cur.execute("""SELECT orig_h, resp_h, ts FROM tls_seen
-                       WHERE resp_p=443 AND ts BETWEEN ? AND ?""", (tmin, tmax))
-        rows = cur.fetchall()
-
-        # map: (orig_h, resp_h) -> sortierte Liste der TLS-Zeitstempel
+        # POSTGRESQL: Get all TLS connections on port 443 in time window
         from collections import defaultdict
         tls_map = defaultdict(list)
-        for o, r, t in rows:
-            tls_map[(str(o), str(r))].append(float(t))
-        for k in tls_map:
-            tls_map[k].sort()
+
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        SELECT orig_h::text, resp_h::text, EXTRACT(EPOCH FROM ts)
+                        FROM tls_seen
+                        WHERE resp_p=443 AND EXTRACT(EPOCH FROM ts) BETWEEN %s AND %s
+                    """, (tmin, tmax))
+                    rows = cur.fetchall()
+
+                    # Build map: (orig_h, resp_h) -> sorted list of TLS timestamps
+                    for o, r, t in rows:
+                        tls_map[(str(o), str(r))].append(float(t))
+                    for k in tls_map:
+                        tls_map[k].sort()
+
+        except Exception as e:
+            logger.error(f"❌ Failed to query tls_seen: {e}")
+            return pd.DataFrame()
 
         # check pro conn-Zeile, ob TLS-Zeit in +/- window existiert
         need_idx = []
@@ -465,114 +848,163 @@ class YAMLRulesEngine:
 
 
     def _promote_whitelist(self, rule_lookup: dict):
+        """POSTGRESQL: Auto-promote frequently seen rule patterns to whitelist"""
         wl = self.params.get("whitelist", {})
         need_hits = int(wl.get("promote_after_hits", 50))
         need_days = int(wl.get("promote_min_days", 5))
         ttl_days  = int(wl.get("ttl_days", 30))
         now = self._now_ts()
-        cutoff = (datetime.utcfromtimestamp(now) - timedelta(days=365)).strftime("%Y-%m-%d")  # 1 Jahr Stats
+        cutoff = (datetime.fromtimestamp(now, timezone.utc) - timedelta(days=365)).strftime("%Y-%m-%d")  # 1 year stats
 
-        cur = self.db.cursor()
-        # Kandidaten mit genügend Tagen & Hits
-        cur.execute("""
-          SELECT rule_id, scope, wkey, COUNT(*) AS dcount, SUM(hits) AS total
-          FROM rule_stats
-          WHERE day >= ?
-          GROUP BY rule_id, scope, wkey
-          HAVING dcount >= ? AND total >= ?
-        """, (cutoff, need_days, need_hits))
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    # POSTGRESQL: Find candidates with enough days & hits for whitelist promotion
+                    cur.execute("""
+                        SELECT rule_id, scope, wkey, COUNT(*) AS dcount, SUM(hits) AS total
+                        FROM rule_stats
+                        WHERE day >= %s
+                        GROUP BY rule_id, scope, wkey
+                        HAVING COUNT(*) >= %s AND SUM(hits) >= %s
+                    """, (cutoff, need_days, need_hits))
 
-        rows = cur.fetchall()
-        for rule_id, scope, wkey, dcount, total in rows:
-            # bereits whitelisted?
-            cur.execute("""SELECT expires_ts FROM rule_whitelist WHERE rule_id=? AND scope=? AND wkey=?""",
-                        (rule_id, scope, wkey))
-            r = cur.fetchone()
-            exp = self._now_ts() + ttl_days*86400
-            if r is None:
-                cur.execute("""INSERT INTO rule_whitelist(rule_id, scope, wkey, created_ts, expires_ts, hits)
-                               VALUES (?,?,?,?,?,?)""",
-                            (rule_id, scope, wkey, now, exp, total))
-            else:
-                # verlängern
-                cur.execute("""UPDATE rule_whitelist SET expires_ts=?, hits=hits+?
-                               WHERE rule_id=? AND scope=? AND wkey=?""",
-                            (exp, total, rule_id, scope, wkey))
-        self.db.commit()
+                    rows = cur.fetchall()
+                    for rule_id, scope, wkey, dcount, total in rows:
+                        # POSTGRESQL: Check if already whitelisted
+                        cur.execute("""SELECT EXTRACT(EPOCH FROM expires_ts) FROM rule_whitelist
+                                       WHERE rule_id = %s AND scope = %s AND wkey = %s""",
+                                    (rule_id, scope, wkey))
+                        r = cur.fetchone()
+                        exp = self._now_ts() + ttl_days * 86400
+
+                        if r is None:
+                            # POSTGRESQL: Insert new whitelist entry
+                            cur.execute("""
+                                INSERT INTO rule_whitelist (rule_id, scope, wkey, created_ts, expires_ts, hits)
+                                VALUES (%s, %s, %s, to_timestamp(%s), to_timestamp(%s), %s)
+                            """, (rule_id, scope, wkey, now, exp, total))
+                        else:
+                            # POSTGRESQL: Extend whitelist expiration
+                            cur.execute("""
+                                UPDATE rule_whitelist
+                                SET expires_ts = to_timestamp(%s), hits = hits + %s
+                                WHERE rule_id = %s AND scope = %s AND wkey = %s
+                            """, (exp, total, rule_id, scope, wkey))
+
+                    conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to promote whitelist in PostgreSQL: {e}")
         
     def _apply_whitelist(self, protocol: str, hits: pd.DataFrame) -> pd.DataFrame:
+        """POSTGRESQL: Filter out whitelisted alerts"""
         if hits is None or hits.empty:
             return hits
         if not self.params.get("alerts", {}).get("suppress_whitelisted", True):
             return hits
 
-        cur = self.db.cursor()
         now = self._now_ts()
         keep_idx = []
-        for i, row in hits.iterrows():
-            rid = row.get("rule", "rule")
-            # Rule-Lookup
-            rule = next((r for r in self.rules if (r.get("id")==rid or r.get("name")==rid)), {})
-            r_id, scope, wkey = self._whitelist_key(rule, row)
-            cur.execute("""SELECT 1 FROM rule_whitelist 
-                           WHERE rule_id=? AND scope=? AND wkey=? AND expires_ts>=? LIMIT 1""",
-                        (r_id, scope, wkey, now))
-            is_wl = (cur.fetchone() is not None)
-            if not is_wl:
-                keep_idx.append(i)
-        return hits.loc[keep_idx]
+
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    for i, row in hits.iterrows():
+                        rid = row.get("rule", "rule")
+                        # Rule-Lookup
+                        rule = next((r for r in self.rules if (r.get("id")==rid or r.get("name")==rid)), {})
+                        r_id, scope, wkey = self._whitelist_key(rule, row)
+
+                        # POSTGRESQL: Check if this pattern is whitelisted and not expired
+                        cur.execute("""
+                            SELECT 1 FROM rule_whitelist
+                            WHERE rule_id = %s AND scope = %s AND wkey = %s
+                              AND EXTRACT(EPOCH FROM expires_ts) >= %s
+                            LIMIT 1
+                        """, (r_id, scope, wkey, now))
+
+                        is_wl = (cur.fetchone() is not None)
+                        if not is_wl:
+                            keep_idx.append(i)
+        except Exception as e:
+            logger.error(f"❌ Failed to apply whitelist: {e}")
+            return hits  # Return all hits if whitelist check fails
+
+        return hits.loc[keep_idx] if keep_idx else pd.DataFrame()
 
     # ---------- State updaters (pro DF/Protokoll) ----------
     def update_state(self, protocol: str, df: pd.DataFrame):
         if df is None or df.empty:
             return
         tnow = self._now_ts()
-        cur = self.db.cursor()
 
         if protocol == "dns":
-            # answers: IPs pro orig_h ablegen (nur A/AAAA; TXT separat für Entropie-Regel)
+            # POSTGRESQL: Save DNS answers for correlation tracking
             orig = df.get("id.orig_h")
             query = df.get("query")  # Domain name (e.g., google.com)
             ans  = df.get("answers")
             qtype= df.get("qtype_name")
             if orig is not None and ans is not None:
-                # jede IP aus answers (kommagetrennt) ablegen
+                # Parse each IP from answers (comma-separated)
                 rows = []
                 for i, a in ans.fillna("").items():
-                    dns_query = str(query.iloc[i]) if query is not None and pd.notna(query.iloc[i]) else ""
+                    dns_query = str(query.loc[i]) if query is not None and pd.notna(query.loc[i]) else ""
                     ips = [x.strip() for x in str(a).split(",") if x and x.strip() != "-"]
                     for ip in ips:
                         if self._is_ip(ip):
-                            rows.append((str(orig.iloc[i]), dns_query, ip, tnow))
+                            rows.append((str(orig.loc[i]), dns_query, ip, tnow))
+
                 if rows:
-                    cur.executemany("INSERT INTO dns_answers(orig_h, dns_request, answer_ip, ts) VALUES (?,?,?,?)", rows)
+                    # Save to PostgreSQL dns_resolution_history and dns_answers
+                    for o, query, ip, t in rows:
+                        self._save_to_dns_resolution_history_postgres(o, query, ip, float(t))
+                        self._save_to_dns_answers_postgres(o, query, ip, float(t))
 
         elif protocol == "conn":
             self._update_state_conn(df)
 
         elif protocol == "ssh":
-            # ssh.version (falls vorhanden)
+            # POSTGRESQL: SSH version tracking for version change detection
             h = df.get("id.orig_h"); p = df.get("id.resp_h"); ver = df.get("version")
             if h is not None and p is not None and ver is not None:
                 rows = []
                 for i in df.index:
-                    v = str(ver.iloc[i]) if pd.notna(ver.iloc[i]) else ""
+                    v = str(ver.loc[i]) if pd.notna(ver.loc[i]) else ""
                     if v:
-                        rows.append((str(h.iloc[i]), str(p.iloc[i]), v, self._now_ts(), self._now_ts()))
+                        rows.append((str(h.loc[i]), str(p.loc[i]), v, self._now_ts(), self._now_ts()))
+
                 if rows:
-                    # upsert (einfach)
-                    for (host, peer, v, fs, ls) in rows:
-                        cur.execute("""SELECT version FROM ssh_versions WHERE host=? AND peer=?""", (host, peer))
-                        r = cur.fetchone()
-                        if r is None:
-                            cur.execute("""INSERT INTO ssh_versions(host, peer, version, first_seen, last_seen)
-                                           VALUES (?,?,?,?,?)""", (host, peer, v, fs, ls))
-                        elif r[0] != v:
-                            cur.execute("""UPDATE ssh_versions SET version=?, last_seen=? WHERE host=? AND peer=?""",
-                                        (v, ls, host, peer))
+                    try:
+                        with self._get_pg_connection() as conn:
+                            with conn.cursor() as cur:
+                                for (host, peer, v, fs, ls) in rows:
+                                    # Check if entry exists
+                                    cur.execute("""
+                                        SELECT id, version FROM ssh_versions
+                                        WHERE host = %s AND peer = %s
+                                        ORDER BY last_seen DESC LIMIT 1
+                                    """, (host, peer))
+                                    existing = cur.fetchone()
+
+                                    if existing:
+                                        # Update if version changed
+                                        if existing[1] != v:
+                                            cur.execute("""
+                                                UPDATE ssh_versions
+                                                SET version = %s, last_seen = to_timestamp(%s)
+                                                WHERE id = %s
+                                            """, (v, ls, existing[0]))
+                                    else:
+                                        # Insert new entry
+                                        cur.execute("""
+                                            INSERT INTO ssh_versions (host, peer, version, first_seen, last_seen)
+                                            VALUES (%s, %s, %s, to_timestamp(%s), to_timestamp(%s))
+                                        """, (host, peer, v, fs, ls))
+                                conn.commit()
+                    except Exception as e:
+                        logger.error(f"❌ Failed to save ssh_versions to PostgreSQL: {e}")
 
         elif protocol == "smtp":
-            # Fehlversuche sammeln (reply_code 5xx, auth_success==False)
+            # POSTGRESQL: SMTP failure tracking for bruteforce detection
             rc = df.get("reply_code"); ok = df.get("auth_success")
             o  = df.get("id.orig_h"); r = df.get("id.resp_h")
             rows=[]
@@ -584,10 +1016,22 @@ class YAMLRulesEngine:
                     fail = True
                 if fail and o is not None and r is not None:
                     rows.append((str(o.iloc[i]), str(r.iloc[i]), tnow))
+
             if rows:
-                cur.executemany("INSERT INTO smtp_fails(orig_h, resp_h, ts) VALUES (?,?,?)", rows)
-                
+                try:
+                    with self._get_pg_connection() as conn:
+                        with conn.cursor() as cur:
+                            for (o, r, t) in rows:
+                                cur.execute("""
+                                    INSERT INTO smtp_fails (orig_h, resp_h, ts)
+                                    VALUES (%s, %s, to_timestamp(%s))
+                                """, (o, r, t))
+                            conn.commit()
+                except Exception as e:
+                    logger.error(f"❌ Failed to save smtp_fails to PostgreSQL: {e}")
+
         elif protocol in ("tls", "ssl"):
+            # POSTGRESQL: TLS connection tracking for non-SSL on port 443 detection
             oh = df.get("id.orig_h"); rh = df.get("id.resp_h")
             rp = pd.to_numeric(df.get("id.resp_p", df.get("resp_p", None)), errors="coerce")
             ts = pd.to_numeric(df.get("ts", None), errors="coerce")
@@ -600,21 +1044,35 @@ class YAMLRulesEngine:
                 port = int(rp.iloc[i]) if rp is not None and pd.notna(rp.iloc[i]) else -1
                 t    = float(ts.iloc[i]) if ts is not None and pd.notna(ts.iloc[i]) else self._now_ts()
                 rows.append((o, r, port, t))
+
             if rows:
-                cur.executemany("INSERT INTO tls_seen(orig_h, resp_h, resp_p, ts) VALUES (?,?,?,?)", rows)
+                try:
+                    with self._get_pg_connection() as conn:
+                        with conn.cursor() as cur:
+                            for (o, r, port, t) in rows:
+                                cur.execute("""
+                                    INSERT INTO tls_seen (orig_h, resp_h, resp_p, ts)
+                                    VALUES (%s, %s, %s, to_timestamp(%s))
+                                """, (o, r, port, t))
+                            conn.commit()
+                except Exception as e:
+                    logger.error(f"❌ Failed to save tls_seen to PostgreSQL: {e}")
 
-        self.db.commit()
-
-        # State-Window Trimmen (optional)
+        # POSTGRESQL: Cleanup old state data (rolling window)
         hours = int(self.params.get("state_window_hours", 48))
-        cutoff = self._now_ts() - hours*3600
-        cur.execute("DELETE FROM dns_answers WHERE ts < ?", (cutoff,))
-        cur.execute("DELETE FROM conn_used  WHERE ts < ?", (cutoff,))
-        cur.execute("DELETE FROM conn_pairs WHERE ts < ?", (cutoff,))
-        cur.execute("DELETE FROM smtp_fails WHERE ts < ?", (cutoff,))
-        cur.execute("DELETE FROM tls_seen WHERE ts < ?", (cutoff,))
+        cutoff_ts = self._now_ts() - hours*3600
 
-        self.db.commit()
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM dns_answers WHERE EXTRACT(EPOCH FROM ts) < %s", (cutoff_ts,))
+                    cur.execute("DELETE FROM conn_used WHERE EXTRACT(EPOCH FROM ts) < %s", (cutoff_ts,))
+                    cur.execute("DELETE FROM conn_pairs WHERE EXTRACT(EPOCH FROM ts) < %s", (cutoff_ts,))
+                    cur.execute("DELETE FROM smtp_fails WHERE EXTRACT(EPOCH FROM ts) < %s", (cutoff_ts,))
+                    cur.execute("DELETE FROM tls_seen WHERE EXTRACT(EPOCH FROM ts) < %s", (cutoff_ts,))
+                    conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to cleanup old state data: {e}")
 
     # ---------- Builtins (stateful detections) ----------
     def builtin_no_dns_resolution(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -641,17 +1099,25 @@ class YAMLRulesEngine:
         if not origs:
             return pd.DataFrame()
 
-        # Alle DNS-Antworten für diese Clients im Fenster laden (ein Query)
-        cur = self.db.cursor()
-        block = 600
+        # POSTGRESQL: Load all DNS answers for these clients in time window
         have_map = set()  # (orig_h, answer_ip)
-        for i in range(0, len(origs), block):
-            chunk = origs[i:i+block]
-            q = ",".join("?" for _ in chunk)
-            cur.execute(f"SELECT orig_h, answer_ip FROM dns_answers WHERE ts>=? AND orig_h IN ({q})",
-                        (cutoff, *chunk))
-            for oh, ip in cur.fetchall():
-                have_map.add((str(oh), str(ip)))
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    # Query in blocks to avoid parameter limits
+                    block = 600
+                    for i in range(0, len(origs), block):
+                        chunk = origs[i:i+block]
+                        cur.execute("""
+                            SELECT orig_h::text, answer_ip::text
+                            FROM dns_answers
+                            WHERE EXTRACT(EPOCH FROM ts) >= %s AND orig_h = ANY(%s)
+                        """, (cutoff, chunk))
+                        for oh, ip in cur.fetchall():
+                            have_map.add((str(oh), str(ip)))
+        except Exception as e:
+            logger.error(f"❌ Failed to query DNS answers: {e}")
+            return pd.DataFrame()
 
         # Zeilen markieren, für die (orig_h, resp_h) NICHT in have_map
         need = []
@@ -669,22 +1135,44 @@ class YAMLRulesEngine:
 
 
     def builtin_dns_never_used(self) -> pd.DataFrame:
-        """DNS zu IPs, die (im Window) nie genutzt wurden -> Alarm aus State (keine Zeilenbasis)"""
-        cur = self.db.cursor()
+        """POSTGRESQL: DNS zu IPs, die (im Window) nie genutzt wurden -> Alarm aus State"""
         hours = int(self.params.get("dns_unused_hours", 24))
         cutoff = self._now_ts() - hours*3600
-        # Alle DNS-Antworten, die älter als cutoff sind …
-        cur.execute("""SELECT orig_h, answer_ip, MIN(ts) FROM dns_answers GROUP BY orig_h, answer_ip""")
-        rows = cur.fetchall()
+
         alerts = []
-        for (orig, ip, first_ts) in rows:
-            if first_ts >= cutoff:  # noch zu frisch
-                continue
-            cur.execute("""SELECT 1 FROM conn_used WHERE orig_h=? AND resp_ip=? AND ts>=? LIMIT 1""",
-                        (orig, ip, first_ts))
-            used = cur.fetchone() is not None
-            if not used:
-                alerts.append({"id.orig_h": orig, "unused_ip": ip, "first_seen": first_ts, "rule": "dns_never_used"})
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    # Get all DNS answers with their first seen time
+                    cur.execute("""
+                        SELECT orig_h::text, answer_ip::text, MIN(EXTRACT(EPOCH FROM ts))
+                        FROM dns_answers
+                        GROUP BY orig_h, answer_ip
+                    """)
+                    rows = cur.fetchall()
+
+                    for (orig, ip, first_ts) in rows:
+                        if first_ts >= cutoff:  # Too recent
+                            continue
+
+                        # Check if this IP was ever used in a connection
+                        cur.execute("""
+                            SELECT 1 FROM conn_used
+                            WHERE orig_h = %s AND resp_ip = %s AND EXTRACT(EPOCH FROM ts) >= %s
+                            LIMIT 1
+                        """, (orig, ip, first_ts))
+
+                        if cur.fetchone() is None:  # Never used
+                            alerts.append({
+                                "id.orig_h": orig,
+                                "unused_ip": ip,
+                                "first_seen": first_ts,
+                                "rule": "dns_never_used"
+                            })
+
+        except Exception as e:
+            logger.error(f"❌ Failed to check dns_never_used: {e}")
+
         return pd.DataFrame(alerts)
 
     def builtin_multi_reconnects(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -717,33 +1205,443 @@ class YAMLRulesEngine:
         return hits
 
     def builtin_smtp_bruteforce(self) -> pd.DataFrame:
-        cur = self.db.cursor()
+        """POSTGRESQL: Detect SMTP bruteforce attempts"""
         thr = int(self.params.get("smtp_bruteforce_threshold", 20))
         hours = int(self.params.get("smtp_window_hours", 1))
         cutoff = self._now_ts() - hours*3600
-        cur.execute("""SELECT orig_h, resp_h, COUNT(*) FROM smtp_fails WHERE ts>=? GROUP BY orig_h, resp_h""",
-                    (cutoff,))
-        out=[]
-        for o,r,c in cur.fetchall():
-            if c >= thr:
-                out.append({"orig_h": o, "resp_h": r, "fails": c, "rule": "smtp_bruteforce"})
+
+        out = []
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        SELECT orig_h::text, resp_h::text, COUNT(*)
+                        FROM smtp_fails
+                        WHERE EXTRACT(EPOCH FROM ts) >= %s
+                        GROUP BY orig_h, resp_h
+                    """, (cutoff,))
+
+                    for o, r, c in cur.fetchall():
+                        if c >= thr:
+                            out.append({"orig_h": o, "resp_h": r, "fails": c, "rule": "smtp_bruteforce"})
+
+        except Exception as e:
+            logger.error(f"❌ Failed to check SMTP bruteforce: {e}")
+
         return pd.DataFrame(out)
 
     def builtin_ssh_version_change(self, df: pd.DataFrame) -> pd.DataFrame:
+        """POSTGRESQL: Detect SSH version changes (suspicious behavior)"""
         if df is None or df.empty: return pd.DataFrame()
         h = df.get("id.orig_h"); p = df.get("id.resp_h"); v = df.get("version")
         if h is None or p is None or v is None: return pd.DataFrame()
-        cur = self.db.cursor()
-        alerts=[]
-        for i in df.index:
-            host, peer, ver = str(h.iloc[i]), str(p.iloc[i]), str(v.iloc[i])
-            if not ver: continue
-            cur.execute("""SELECT version FROM ssh_versions WHERE host=? AND peer=?""", (host, peer))
-            row = cur.fetchone()
-            if row and row[0] != ver:
-                alerts.append({"orig_h": host, "resp_h": peer, "old_version": row[0], "new_version": ver,
-                               "rule": "multiple_ssh_versions"})
+
+        alerts = []
+        try:
+            with self._get_pg_connection() as conn:
+                with conn.cursor() as cur:
+                    for i in df.index:
+                        host, peer, ver = str(h.iloc[i]), str(p.iloc[i]), str(v.iloc[i])
+                        if not ver: continue
+
+                        # POSTGRESQL: Query existing SSH version for this host-peer pair
+                        cur.execute("""SELECT version FROM ssh_versions WHERE host = %s AND peer = %s""", (host, peer))
+                        row = cur.fetchone()
+
+                        if row and row[0] != ver:
+                            alerts.append({"orig_h": host, "resp_h": peer, "old_version": row[0], "new_version": ver,
+                                           "rule": "multiple_ssh_versions"})
+        except Exception as e:
+            logger.error(f"❌ Failed to check SSH version changes: {e}")
+
         return pd.DataFrame(alerts)
+
+    # ========== NEW DETECTION METHODS - SAVE TO POSTGRESQL ONLY ==========
+
+    def builtin_devices_changing_ips(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Detects when devices (MAC addresses) change their IP addresses.
+        This is suspicious - could indicate:
+        - IP spoofing
+        - Device cloning
+        - ARP poisoning attack
+
+        Saves ONLY to PostgreSQL: device_ip_history table
+        """
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        # Check if we have PostgreSQL connection
+        if not DB_AVAILABLE:
+            logger.warning("PostgreSQL not available - skipping devices_changing_ips detection")
+            return pd.DataFrame()
+
+        alerts = []
+
+        try:
+            # Get database connection
+            pg_db = get_db()
+
+            for i in df.index:
+                # Extract device identifier (MAC address) and IP
+                mac = df.get("orig_l2_addr", pd.Series([None]*len(df))).iloc[i] if "orig_l2_addr" in df else None
+                ip = df.get("id.orig_h", pd.Series([None]*len(df))).iloc[i] if "id.orig_h" in df else None
+                hostname = df.get("hostname", pd.Series([None]*len(df))).iloc[i] if "hostname" in df else None
+
+                if not mac or not ip:
+                    continue
+
+                mac = str(mac).strip()
+                ip = str(ip).strip()
+
+                # Query PostgreSQL to check if this MAC has used a different IP recently
+                with pg_db.get_connection() as conn:
+                    with conn.cursor() as cur:
+                        # Check for different IPs used by this MAC in last 48 hours
+                        cur.execute("""
+                            SELECT DISTINCT ip_address::text
+                            FROM device_ip_history
+                            WHERE mac_address = %s
+                              AND ip_address::text != %s
+                              AND last_seen > NOW() - INTERVAL '48 hours'
+                            LIMIT 5
+                        """, (mac, ip))
+
+                        previous_ips = [row[0] for row in cur.fetchall()]
+
+                        if previous_ips:
+                            # ALERT: Device changed IP!
+                            logger.warning(f"🔄 Device {mac} changed IP from {previous_ips} to {ip}")
+                            alerts.append({
+                                "orig_h": ip,
+                                "resp_h": "",
+                                "mac_address": mac,
+                                "previous_ips": ",".join(previous_ips),
+                                "new_ip": ip,
+                                "rule": "devices_changing_ips"
+                            })
+
+                        # Save/Update in PostgreSQL (UPSERT)
+                        cur.execute("""
+                            INSERT INTO device_ip_history
+                            (mac_address, ip_address, hostname, first_seen, last_seen, connection_count)
+                            VALUES (%s, %s::inet, %s, NOW(), NOW(), 1)
+                            ON CONFLICT (mac_address, ip_address)
+                            DO UPDATE SET
+                                last_seen = NOW(),
+                                connection_count = device_ip_history.connection_count + 1
+                        """, (mac, ip, hostname))
+
+                    conn.commit()
+
+        except Exception as e:
+            logger.error(f"Error in builtin_devices_changing_ips: {e}")
+
+        return pd.DataFrame(alerts)
+
+    def builtin_ssh_version_changing(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Detects when a host CHANGES its SSH version over time (not just using multiple versions).
+        This is highly suspicious - could indicate:
+        - Compromised system
+        - Man-in-the-middle attack
+        - Malware changing SSH configuration
+
+        Different from multiple_ssh_versions:
+        - multiple_ssh_versions: Host uses different versions simultaneously (normal)
+        - ssh_version_changing: Host CHANGES version over time (suspicious!)
+
+        Saves ONLY to PostgreSQL: ssh_version_history table
+        """
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        if not DB_AVAILABLE:
+            logger.warning("PostgreSQL not available - skipping ssh_version_changing detection")
+            return pd.DataFrame()
+
+        alerts = []
+
+        try:
+            pg_db = get_db()
+
+            for i in df.index:
+                source_ip = df.get("id.orig_h", pd.Series([None]*len(df))).iloc[i] if "id.orig_h" in df else None
+                dest_ip = df.get("id.resp_h", pd.Series([None]*len(df))).iloc[i] if "id.resp_h" in df else None
+                version = df.get("version", pd.Series([None]*len(df))).iloc[i] if "version" in df else None
+
+                if not source_ip or not dest_ip or not version:
+                    continue
+
+                source_ip = str(source_ip).strip()
+                dest_ip = str(dest_ip).strip()
+                version = str(version).strip()
+
+                with pg_db.get_connection() as conn:
+                    with conn.cursor() as cur:
+                        # Check if this connection previously used a DIFFERENT SSH version
+                        cur.execute("""
+                            SELECT ssh_version
+                            FROM ssh_version_history
+                            WHERE source_ip = %s::inet
+                              AND dest_ip = %s::inet
+                              AND ssh_version != %s
+                              AND last_seen > NOW() - INTERVAL '48 hours'
+                            ORDER BY last_seen DESC
+                            LIMIT 1
+                        """, (source_ip, dest_ip, version))
+
+                        previous_version_row = cur.fetchone()
+
+                        if previous_version_row:
+                            previous_version = previous_version_row[0]
+                            # ALERT: SSH version changed!
+                            logger.warning(f"🔄 SSH version changed for {source_ip} → {dest_ip}: {previous_version} → {version}")
+                            alerts.append({
+                                "orig_h": source_ip,
+                                "resp_h": dest_ip,
+                                "old_version": previous_version,
+                                "new_version": version,
+                                "rule": "ssh_version_changing"
+                            })
+
+                        # Save/Update in PostgreSQL (no ON CONFLICT since table has no unique constraint)
+                        # Check if exists first
+                        cur.execute("""
+                            SELECT id, connection_count FROM ssh_version_history
+                            WHERE source_ip = %s::inet AND dest_ip = %s::inet AND ssh_version = %s
+                        """, (source_ip, dest_ip, version))
+
+                        existing = cur.fetchone()
+                        if existing:
+                            # Update existing record
+                            cur.execute("""
+                                UPDATE ssh_version_history
+                                SET last_seen = NOW(), connection_count = connection_count + 1, updated_at = NOW()
+                                WHERE id = %s
+                            """, (existing[0],))
+                        else:
+                            # Insert new record
+                            cur.execute("""
+                                INSERT INTO ssh_version_history
+                                (source_ip, dest_ip, ssh_version, first_seen, last_seen, connection_count)
+                                VALUES (%s::inet, %s::inet, %s, NOW(), NOW(), 1)
+                            """, (source_ip, dest_ip, version))
+
+                    conn.commit()
+
+        except Exception as e:
+            logger.error(f"Error in builtin_ssh_version_changing: {e}")
+
+        return pd.DataFrame(alerts)
+
+    def builtin_incompatible_cn(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Detects SSL/TLS certificates where the Common Name (CN) doesn't match the server name.
+        This indicates:
+        - Phishing attempt
+        - Man-in-the-middle attack
+        - Misconfigured server
+        - Certificate reuse across domains
+
+        Parses certificate subject field to extract CN and compares with server_name.
+        Alerts saved to PostgreSQL: alerts table
+        """
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        alerts = []
+
+        try:
+            for i in df.index:
+                server_name = df.get("server_name", pd.Series([None]*len(df))).iloc[i] if "server_name" in df else None
+                subject = df.get("subject", pd.Series([None]*len(df))).iloc[i] if "subject" in df else None
+                orig_h = df.get("id.orig_h", pd.Series([None]*len(df))).iloc[i] if "id.orig_h" in df else None
+                resp_h = df.get("id.resp_h", pd.Series([None]*len(df))).iloc[i] if "id.resp_h" in df else None
+
+                if not server_name or not subject:
+                    continue
+
+                server_name = str(server_name).strip().lower()
+                subject = str(subject).strip()
+
+                # Extract CN from subject (format: "CN=example.com,O=Company,...")
+                import re
+                cn_match = re.search(r'CN=([^,]+)', subject, re.IGNORECASE)
+
+                if cn_match:
+                    cn = cn_match.group(1).strip().lower()
+
+                    # Check if CN matches server_name (support wildcards)
+                    cn_pattern = cn.replace('*.', r'[^.]+\.')  # Convert *.example.com to regex
+                    cn_regex = re.compile(f'^{cn_pattern}$')
+
+                    if not cn_regex.match(server_name):
+                        # ALERT: CN doesn't match server_name!
+                        logger.warning(f"⚠️ SSL CN mismatch: server_name='{server_name}' vs CN='{cn}'")
+                        alerts.append({
+                            "orig_h": str(orig_h) if orig_h else "",
+                            "resp_h": str(resp_h) if resp_h else "",
+                            "server_name": server_name,
+                            "certificate_cn": cn,
+                            "rule": "incompatible_cn"
+                        })
+
+        except Exception as e:
+            logger.error(f"Error in builtin_incompatible_cn: {e}")
+
+        return pd.DataFrame(alerts)
+
+    def builtin_young_domains(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Detects potentially young/newly registered domains using heuristic analysis.
+
+        Young domains are often used in phishing, malware C2, and other malicious activities.
+        Since real-time WHOIS lookups are slow and rate-limited, we use heuristics:
+
+        1. Suspicious TLDs (.tk, .ml, .ga, .cf, .gq - free TLDs favored by attackers)
+        2. High entropy domain names (random-looking, DGA-like)
+        3. Domains with numbers/hyphens (common in generated domains)
+        4. Very short or very long domain names
+
+        Works on:
+        - DNS queries (query field)
+        - HTTP requests (host field)
+
+        Research: Analysis of Newly Registered Domains (Hao et al. 2013)
+        """
+        if df is None or df.empty:
+            return pd.DataFrame()
+
+        alerts = []
+
+        # Suspicious TLDs - free TLDs commonly abused by attackers
+        SUSPICIOUS_TLDS = [
+            '.tk', '.ml', '.ga', '.cf', '.gq',  # Freenom free TLDs
+            '.pw', '.cc', '.ws', '.info', '.biz',  # Cheap/free domains
+            '.top', '.xyz', '.club', '.work', '.click',  # New gTLDs
+            '.stream', '.download', '.racing', '.win',  # Spam TLDs
+        ]
+
+        try:
+            # Extract domain field (query for DNS, host for HTTP)
+            domain_col = None
+            if 'query' in df.columns:
+                domain_col = 'query'
+            elif 'host' in df.columns:
+                domain_col = 'host'
+            elif 'server_name' in df.columns:
+                domain_col = 'server_name'
+
+            if not domain_col:
+                return pd.DataFrame()
+
+            for i in df.index:
+                domain = df.get(domain_col, pd.Series([None]*len(df))).iloc[i]
+                orig_h = df.get("id.orig_h", pd.Series([None]*len(df))).iloc[i] if "id.orig_h" in df else None
+                resp_h = df.get("id.resp_h", pd.Series([None]*len(df))).iloc[i] if "id.resp_h" in df else None
+
+                if not domain or pd.isna(domain):
+                    continue
+
+                domain = str(domain).strip().lower()
+
+                # Skip if not a valid domain (IP addresses, empty, etc.)
+                if not domain or self._is_ip(domain) or len(domain) < 4:
+                    continue
+
+                # No hardcoded trusted domains - rely on reputation APIs for accuracy
+                # All domains with suspicious heuristics will be checked via APIs
+
+                suspicion_reasons = []
+                suspicion_score = 0
+
+                # Check 1: Suspicious TLD
+                for tld in SUSPICIOUS_TLDS:
+                    if domain.endswith(tld):
+                        suspicion_reasons.append(f"Suspicious TLD: {tld}")
+                        suspicion_score += 3
+                        break
+
+                # Check 2: High entropy (DGA-like)
+                domain_entropy = self._entropy(domain.split('.')[0])  # Check SLD only
+                if domain_entropy > 3.8:
+                    suspicion_reasons.append(f"High entropy: {domain_entropy:.2f}")
+                    suspicion_score += 2
+
+                # Check 3: Contains many numbers (e.g., domain123456.com)
+                num_count = sum(c.isdigit() for c in domain)
+                if num_count > 3:
+                    suspicion_reasons.append(f"Many numbers: {num_count}")
+                    suspicion_score += 1
+
+                # Check 4: Contains hyphens (common in generated domains)
+                hyphen_count = domain.count('-')
+                if hyphen_count > 2:
+                    suspicion_reasons.append(f"Many hyphens: {hyphen_count}")
+                    suspicion_score += 1
+
+                # Check 5: Very long domain (>30 chars in SLD)
+                sld_length = len(domain.split('.')[0])
+                if sld_length > 30:
+                    suspicion_reasons.append(f"Long domain: {sld_length} chars")
+                    suspicion_score += 1
+
+                # Check 6: Very short domain (<4 chars in SLD, excluding common ones)
+                if sld_length < 4 and not any(common in domain for common in ['fb.', 'wa.', 'goo.', 'bit.']):
+                    suspicion_reasons.append(f"Very short: {sld_length} chars")
+                    suspicion_score += 1
+
+                # Alert if suspicion score is high enough
+                if suspicion_score >= 3:  # Threshold: need at least 3 points
+                    # ✅ NEW: Check reputation APIs before alerting
+                    try:
+                        reputation_checker = get_reputation_checker()
+                        is_malicious, reputation_score, sources = reputation_checker.check_domain(domain)
+
+                        if is_malicious:
+                            # Domain is confirmed malicious by reputation APIs - TRUE POSITIVE!
+                            logger.error(f"🚨 CONFIRMED MALICIOUS DOMAIN: {domain} "
+                                       f"(heuristic score: {suspicion_score}, "
+                                       f"reputation: {reputation_score}/100, "
+                                       f"sources: {list(sources.keys())})")
+                            alerts.append({
+                                "orig_h": str(orig_h) if orig_h else "",
+                                "resp_h": str(resp_h) if resp_h else "",
+                                "domain": domain,
+                                "suspicion_score": suspicion_score,
+                                "reputation_score": reputation_score,
+                                "reputation_sources": sources,
+                                "reasons": ", ".join(suspicion_reasons),
+                                "rule": "young_domains",
+                                "confirmed_malicious": True
+                            })
+                        else:
+                            # Domain is clean according to reputation APIs - FALSE POSITIVE (skip alert)
+                            logger.debug(f"✅ Domain {domain} has clean reputation "
+                                       f"(heuristic score: {suspicion_score}, "
+                                       f"reputation: {reputation_score}/100) - SKIPPING ALERT")
+                            # Don't add to alerts - it's a false positive
+                    except Exception as rep_error:
+                        # If reputation check fails, fall back to heuristic-only detection
+                        logger.warning(f"⚠️ Reputation check failed for {domain}, using heuristic only: {rep_error}")
+                        logger.warning(f"⚠️ Suspicious young domain: {domain} (score: {suspicion_score})")
+                        alerts.append({
+                            "orig_h": str(orig_h) if orig_h else "",
+                            "resp_h": str(resp_h) if resp_h else "",
+                            "domain": domain,
+                            "suspicion_score": suspicion_score,
+                            "reasons": ", ".join(suspicion_reasons),
+                            "rule": "young_domains",
+                            "confirmed_malicious": False  # Unknown
+                        })
+
+        except Exception as e:
+            logger.error(f"Error in builtin_young_domains: {e}")
+
+        return pd.DataFrame(alerts)
+
+    # ========== END NEW DETECTION METHODS ==========
 
     # ---------- Row-rule Evaluator ----------
     def _eval_condition(self, series: pd.Series, op: str, value):
@@ -763,7 +1661,10 @@ class YAMLRulesEngine:
         if op == "endswith":     return series.astype(str).str.endswith(str(value),  na=False)
         if op == "is_private_ip":return series.astype(str).apply(self._is_private_ip)
         if op == "not_private_ip":return ~series.astype(str).apply(self._is_private_ip)
+        # Check if IP is IN your local networks (e.g., 192.168.10.0/24)
         if op == "in_cidrs":     return series.astype(str).apply(lambda ip: any(ipaddress.ip_address(ip) in n for n in self.local_cidrs) if self._is_ip(ip) else False)
+        # Check if IP is NOT in your local networks (detects connections to other private networks - suspicious!)
+        if op == "not_in_cidrs": return series.astype(str).apply(lambda ip: not any(ipaddress.ip_address(ip) in n for n in self.local_cidrs) if self._is_ip(ip) else False)
         if op == "entropy_gt":   return series.astype(str).apply(self._entropy) > float(value)
         
         if op == "not_in":           return ~series.astype(str).isin(list(value))
@@ -774,16 +1675,23 @@ class YAMLRulesEngine:
 
     def apply_row_rules(self, protocol: str, df: pd.DataFrame) -> pd.DataFrame:
         hits = []
+        rules_checked = 0
+        rules_triggered = []
+
         for rule in self.rules:
-            if not rule.get("enabled", True): 
+            if not rule.get("enabled", True):
                 continue
             if "type" in rule and rule["type"] != "row":
                 continue
             protos = [p.lower() for p in rule.get("protocols", [])]
             if protocol.lower() not in protos:
                 continue
+
+            rules_checked += 1
+            rule_id = rule.get("id", rule.get("name","rule"))
+
             where = rule.get("where", [])
-            if not where: 
+            if not where:
                 continue
             mask = pd.Series(True, index=df.index)
             for cond in where:
@@ -792,14 +1700,25 @@ class YAMLRulesEngine:
                     mask &= False; break
                 mask &= self._eval_condition(df[col], cond.get("op","=="), cond.get("value"))
             if mask.any():
+                match_count = mask.sum()
                 m = df[mask].copy()
-                m["rule"] = rule.get("id", rule.get("name","rule"))
+                m["rule"] = rule_id
                 hits.append(m)
+                rules_triggered.append(f"{rule_id}({match_count})")
+
+        # Clean summary logging
+        if rules_triggered:
+            logger.info(f"   🎯 Row rules: {', '.join(rules_triggered)}")
+        logger.debug(f"   ✓ Row-based: {rules_checked} checked, {len(rules_triggered)} triggered")
+
         return pd.concat(hits, ignore_index=True) if hits else pd.DataFrame()
 
     # ---------- Builtin dispatcher ----------
     def apply_builtin_rules(self, protocol: str, df: pd.DataFrame) -> pd.DataFrame:
         out = []
+        rules_checked = 0
+        rules_triggered = []
+
         for rule in self.rules:
             if not rule.get("enabled", True):
                 continue
@@ -808,7 +1727,11 @@ class YAMLRulesEngine:
             protos = [p.lower() for p in rule.get("protocols", [])]
             if protocol.lower() not in protos and rule.get("protocols") != ["*"]:
                 continue
+
+            rules_checked += 1
+            rule_id = rule.get("id", "unknown")
             name = rule.get("name")
+
             if name == "no_dns_resolution" and protocol == "conn":
                 m = self.builtin_no_dns_resolution(df)
             elif name == "dns_never_used" and protocol in ("conn","dns"):
@@ -823,13 +1746,146 @@ class YAMLRulesEngine:
                 m = self.builtin_ssh_version_change(df)
             elif name == "non_ssl_443_no_tlslog" and protocol == "conn":
                 m = self.builtin_conn443_without_tlslog(df)
-
+            # NEW DETECTION METHODS - PostgreSQL only
+            elif name == "detect_devices_changing_ips" and protocol == "conn":
+                m = self.builtin_devices_changing_ips(df)
+            elif name == "detect_ssh_version_changing" and protocol == "ssh":
+                m = self.builtin_ssh_version_changing(df)
+            elif name == "detect_incompatible_cn" and protocol in ("ssl", "tls"):
+                m = self.builtin_incompatible_cn(df)
+            elif name == "detect_young_domains" and protocol in ("dns", "http"):
+                m = self.builtin_young_domains(df)
             else:
                 m = pd.DataFrame()
+
             if not m.empty:
-                m["rule"] = rule.get("id", name)
+                match_count = len(m)
+                m["rule"] = rule_id
                 out.append(m)
+                rules_triggered.append(f"{rule_id}({match_count})")
+
+        # Clean summary logging
+        if rules_triggered:
+            logger.info(f"   🎯 Builtin rules: {', '.join(rules_triggered)}")
+        logger.debug(f"   ✓ Builtin: {rules_checked} checked, {len(rules_triggered)} triggered")
+
         return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+
+    # ---------- Behavior Baseline Integration (SIMPLE APPROACH) ----------
+    def filter_alerts_with_baselines(self, protocol: str, alerts_df: pd.DataFrame, orig_df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Filter out false positives using behavior baselines.
+        SIMPLE approach: Check if alert is within normal learned patterns.
+
+        Args:
+            protocol: Protocol name
+            alerts_df: DataFrame of alerts to filter
+            orig_df: Original data (for context)
+
+        Returns:
+            Filtered alerts DataFrame (false positives removed)
+        """
+        if self.baseline_tracker is None or alerts_df.empty:
+            return alerts_df
+
+        filtered_alerts = []
+
+        for idx, alert in alerts_df.iterrows():
+            rule_id = alert.get('rule', '')
+            keep_alert = True
+            reason = ""
+
+            # Long connections: Check if duration is anomalous for this service
+            if rule_id == 'long_connections' and protocol == 'conn':
+                duration = alert.get('duration', 0)
+                service = alert.get('service', 'unknown')
+                dst_ip = alert.get('id.resp_h')
+                dst_port = alert.get('id.resp_p')
+
+                is_anom, conf, reason = self.baseline_tracker.is_duration_anomalous(
+                    service, duration, dst_ip, dst_port
+                )
+
+                # Only keep alert if baseline confirms it's anomalous
+                if not is_anom:
+                    keep_alert = False
+                    logger.debug(f"❌ Filtered long_connections: {reason}")
+
+            # Data exfiltration: Check if upload is anomalous for this user
+            elif rule_id == 'data_exfiltration' and protocol == 'conn':
+                src_ip = alert.get('id.orig_h')
+                upload_bytes = alert.get('orig_ip_bytes', 0)
+                dst_ip = alert.get('id.resp_h')
+
+                is_anom, conf, reason = self.baseline_tracker.is_upload_anomalous(
+                    src_ip, upload_bytes, dst_ip
+                )
+
+                # Only keep alert if baseline confirms it's anomalous
+                if not is_anom:
+                    keep_alert = False
+                    logger.debug(f"❌ Filtered data_exfiltration: {reason}")
+
+            # Unknown ports: Check if port is known in this network
+            elif rule_id == 'unknown_ports' and protocol == 'conn':
+                dst_port = alert.get('id.resp_p', 0)
+
+                is_known, service = self.baseline_tracker.is_port_known(dst_port, min_connections=10)
+
+                # Filter out if port is known in this network
+                if is_known:
+                    keep_alert = False
+                    logger.debug(f"❌ Filtered unknown_ports: Port {dst_port} is known ({service})")
+
+            # Keep alert if it passed baseline checks
+            if keep_alert:
+                filtered_alerts.append(alert)
+
+        return pd.DataFrame(filtered_alerts) if filtered_alerts else pd.DataFrame()
+
+    def learn_from_traffic(self, protocol: str, df: pd.DataFrame):
+        """
+        Learn normal patterns from traffic to build baselines.
+        Called on ALL traffic (not just alerts).
+
+        Args:
+            protocol: Protocol name
+            df: Traffic data
+        """
+        if self.baseline_tracker is None or df.empty:
+            return
+
+        try:
+            # Learn connection duration patterns
+            if protocol == 'conn' and 'duration' in df.columns:
+                for idx, row in df.iterrows():
+                    duration = row.get('duration', 0)
+                    if duration > 0:
+                        service = row.get('service', 'unknown')
+                        dst_ip = row.get('id.resp_h')
+                        dst_port = row.get('id.resp_p')
+                        self.baseline_tracker.learn_service_duration(service, duration, dst_ip, dst_port)
+
+                # Learn upload/download patterns
+                for idx, row in df.iterrows():
+                    src_ip = row.get('id.orig_h')
+                    upload = row.get('orig_ip_bytes', 0)
+                    download = row.get('resp_ip_bytes', 0)
+                    if upload > 0 or download > 0:
+                        dst_ip = row.get('id.resp_h')
+                        self.baseline_tracker.learn_user_transfer(src_ip, upload, download, dst_ip)
+
+                # Learn network port usage
+                for idx, row in df.iterrows():
+                    dst_port = row.get('id.resp_p', 0)
+                    if dst_port > 0:
+                        service = row.get('service')
+                        self.baseline_tracker.learn_network_port(dst_port, service)
+
+                logger.debug(f"📊 Learned baselines from {len(df)} conn records")
+
+        except Exception as e:
+            logger.warning(f"⚠️  Baseline learning failed: {e}")
 
     # ---------- Main entry: pro Datei/DF ----------
     def process(self, protocol: str, df: pd.DataFrame, source: str = "live") -> pd.DataFrame:
@@ -846,6 +1902,12 @@ class YAMLRulesEngine:
             self.update_state(protocol, df)
         finally:
             self._current_source = None
+
+        # ✅ LEARN FROM TRAFFIC: Build behavior baselines from ALL traffic (not just alerts)
+        try:
+            self.learn_from_traffic(protocol, df)
+        except Exception as e:
+            logger.debug(f"Baseline learning skipped: {e}")
 
         # Einzelne Regelklassen ausführen (müssen DataFrames oder None liefern)
         try:
@@ -877,6 +1939,16 @@ class YAMLRulesEngine:
                 hits[col] = None
         hits["protocol"] = hits["protocol"].fillna(protocol)
 
+        # ✅ FILTER WITH BASELINES: Remove false positives using learned patterns
+        try:
+            original_count = len(hits)
+            hits = self.filter_alerts_with_baselines(protocol, hits, df)
+            filtered_count = original_count - len(hits)
+            if filtered_count > 0:
+                logger.info(f"📊 Baselines filtered {filtered_count} false positives from {protocol}")
+        except Exception as e:
+            logger.debug(f"Baseline filtering skipped: {e}")
+
         # Whitelist anwenden (ohne Fehler, selbst wenn leer)
         try:
             hits = self._apply_whitelist(protocol, hits)
@@ -889,10 +1961,16 @@ class YAMLRulesEngine:
         if hits is not None and isinstance(hits, pd.DataFrame) and not hits.empty:
             try:
                 self._persist_alerts(protocol, hits, source)
+                # Clean summary
+                unique_rules = hits['rule'].nunique() if 'rule' in hits.columns else 0
+                logger.info(f"   📊 [{protocol}] {len(hits)} anomalies from {unique_rules} rules → saved to database")
             except Exception:
                 # optional: logger.exception("[RULES] alert persist failed")
                 pass
             return hits
+        else:
+            # Clean "no anomalies" message
+            logger.debug(f"   ✓ [{protocol}] No rule-based anomalies detected")
 
         return pd.DataFrame()
 
@@ -1008,6 +2086,14 @@ class LiveAnomalyDetector:
         params = getattr(self.rules_engine, "params", {}) if self.rules_engine else {}
         metrics_db = self.out_dir / "metrics.sqlite"
         self.drift = LiveDriftMonitor(str(metrics_db), params=params)
+
+        # ✅ BEHAVIOR BASELINES: Learn normal patterns to reduce false positives
+        try:
+            self.baseline_tracker = get_baseline_tracker()
+            logger.info("✅ Behavior baseline tracker enabled - will learn normal patterns")
+        except Exception as e:
+            logger.warning(f"⚠️  Behavior baselines unavailable: {e}")
+            self.baseline_tracker = None
 
         # optional: merken, wo die live_state.sqlite liegt (für Fallback)
         self.state_db_path = getattr(self.rules_engine, "state_db_path", None) \
@@ -1213,106 +2299,179 @@ class LiveAnomalyDetector:
     
     def read_zeek_log_incremental(self, log_file_path: Path) -> pd.DataFrame:
         """
-        Inkrementeller High-throughput-Reader:
-          * liest rohe BYTES (cap via LIVE_MAX_BYTES, default 32MB) ab letzter Position
-          * capped an letzter '\n', Rest wird gepuffert
-          * parst TSV mit pandas (comment='#'), optional mit usecols für weniger I/O
-          * Fallback: NDJSON, falls kein '#fields'
+        Incremental high-throughput reader with support for both plain and compressed files:
+          * Supports .log (plain text) and .gz (gzip compressed) files
+          * For plain files: reads raw BYTES (cap via LIVE_MAX_BYTES, default 32MB) from last position
+          * For compressed files: reads entire file (since they're archived/rotated)
+          * Parses TSV with pandas (comment='#'), optional with usecols for less I/O
+          * Fallback: NDJSON, if no '#fields'
         """
         key = str(log_file_path)
         proto = log_file_path.stem.lower()
 
-        # (optional) Minimale Spalten pro Protokoll – entlastet Parser und RAM
+        # Check if file is gzip compressed
+        is_gzipped = log_file_path.suffix == '.gz' or log_file_path.name.endswith('.log.gz')
+        if is_gzipped:
+            # For gzipped files, remove .gz from stem to get protocol name
+            proto = log_file_path.name.replace('.gz', '').split('.')[0].lower()
+
+        # (optional) Minimal columns per protocol – reduces parser and RAM load
         proto_usecols = {
             "conn": {"ts","id.orig_h","id.resp_h","id.resp_p","proto","service",
                      "duration","orig_bytes","resp_bytes","orig_pkts","resp_pkts",
-                     "orig_ip_bytes","resp_ip_bytes","conn_state"},
-            "dns":  {"ts","id.orig_h","id.resp_h","qtype_name","answers"},
-            "ssl":  {"ts","id.orig_h","id.resp_h","id.resp_p"},
+                     "orig_ip_bytes","resp_ip_bytes","conn_state","orig_l2_addr"},
+            "dns":  {"ts","id.orig_h","id.resp_h","qtype_name","answers","query"},
+            "ssl":  {"ts","id.orig_h","id.resp_h","id.resp_p","server_name","subject","cert_hash","ja3"},
+            "tls":  {"ts","id.orig_h","id.resp_h","id.resp_p","server_name","subject","cert_hash","ja3"},
             "http": {"ts","id.orig_h","id.resp_h","id.resp_p","method","status_code",
                      "request_body_len","trans_depth","user_agent","host"},
+            "ssh":  {"ts","id.orig_h","id.resp_h","version"},
             "files":{"ts","analyzers","total_bytes","missing_bytes","extracted_size",
                      "overflow_bytes","source","mime_type","rx_hosts","sha256"},
         }
-        want = None  # None = alle
+        want = None  # None = all columns
         if proto in proto_usecols:
             want = proto_usecols[proto]
 
         try:
-            last_pos = self.file_tracker.get_last_position(key)
-            size_now = log_file_path.stat().st_size
-            if size_now < last_pos:
-                logger.info(f"📄 File {log_file_path.name} appears rotated, resetting position")
-                last_pos = 0
-            if size_now <= last_pos:
-                return pd.DataFrame()
+            # Different handling for compressed vs plain files
+            if is_gzipped:
+                # COMPRESSED FILE: Read entire file (they're archived, won't grow)
+                # Track by modification time to avoid re-processing
+                mtime = log_file_path.stat().st_mtime
+                last_mtime = self.file_tracker.get_last_position(key)
 
-            # Header entdecken (und cachen)
-            header = self._zeek_headers.get(key)
-            if not header:
-                with open(log_file_path, "rb") as fh:
-                    head = fh.read(64*1024).decode("utf-8", errors="ignore")
-                for line in head.splitlines():
-                    if line.startswith("#fields"):
-                        header = line.strip().split("\t")[1:]
-                        self._zeek_headers[key] = header
-                        break
-                if not header:
-                    header = None  # evtl. NDJSON
-
-            # Bytes-Chunk ab aktueller Position
-            with open(log_file_path, "rb") as fb:
-                fb.seek(last_pos)
-                raw = fb.read(self.max_bytes_per_pass)
-                if not raw:
+                # If already processed (same mtime), skip
+                if mtime <= last_mtime:
                     return pd.DataFrame()
 
-            if key in self._leftover_bytes and self._leftover_bytes[key]:
-                raw = self._leftover_bytes[key] + raw
-                self._leftover_bytes[key] = b""
+                logger.info(f"📦 Reading compressed file: {log_file_path.name}")
 
-            cut = raw.rfind(b"\n")
-            if cut == -1:
-                self._leftover_bytes[key] = raw
-                return pd.DataFrame()
+                # Read entire gzipped file
+                with gzip.open(log_file_path, 'rb') as fh:
+                    raw = fh.read()
+                    if not raw:
+                        return pd.DataFrame()
 
-            block_bytes = raw[:cut]
-            leftover    = raw[cut+1:]
-            self._leftover_bytes[key] = leftover
-            new_pos = last_pos + len(block_bytes) + 1
-            self.file_tracker.update_position(key, new_pos)
+                text = raw.decode("utf-8", errors="ignore")
 
-            text = block_bytes.decode("utf-8", errors="ignore")
+                # Update tracker with current mtime
+                self.file_tracker.update_position(key, mtime)
 
-            if header:
-                # Optional: usecols nur, wenn es diese Spalten überhaupt gibt
-                usecols = None
-                if want:
-                    usecols = [c for c in header if c in want] or None
+                # Extract header from content
+                header = self._zeek_headers.get(key)
+                if not header:
+                    for line in text.splitlines():
+                        if line.startswith("#fields"):
+                            header = line.strip().split("\t")[1:]
+                            self._zeek_headers[key] = header
+                            break
 
-                df = pd.read_csv(
-                    io.StringIO(text),
-                    sep="\t",
-                    header=None,
-                    names=header,
-                    comment="#",
-                    engine="c",
-                    dtype=str,
-                    na_filter=False,
-                    usecols=usecols
-                )
-                logger.info(f"📖 Read {len(df)} new lines from {log_file_path.name}"
-                            f"{' (capped)' if (new_pos < size_now) else ''}")
-                return df
+                if header:
+                    # Optional: usecols only if these columns exist
+                    usecols = None
+                    if want:
+                        usecols = [c for c in header if c in want] or None
 
-            # Fallback: NDJSON
-            df_json = self._parse_ndjson_chunk(text)
-            if not df_json.empty:
-                for c in ("id.resp_p","resp_p","id.orig_p","orig_p"):
-                    if c in df_json.columns:
-                        df_json[c] = pd.to_numeric(df_json[c], errors="coerce")
-                logger.info(f"📖 Read {len(df_json)} new JSON lines from {log_file_path.name}")
-                return df_json
+                    df = pd.read_csv(
+                        io.StringIO(text),
+                        sep="\t",
+                        header=None,
+                        names=header,
+                        comment="#",
+                        engine="c",
+                        dtype=str,
+                        na_filter=False,
+                        usecols=usecols
+                    )
+                    logger.info(f"📖 Read {len(df)} lines from compressed {log_file_path.name}")
+                    return df
+
+                # Fallback: NDJSON
+                df_json = self._parse_ndjson_chunk(text)
+                if not df_json.empty:
+                    for c in ("id.resp_p","resp_p","id.orig_p","orig_p"):
+                        if c in df_json.columns:
+                            df_json[c] = pd.to_numeric(df_json[c], errors="coerce")
+                    logger.info(f"📖 Read {len(df_json)} JSON lines from compressed {log_file_path.name}")
+                    return df_json
+
+            else:
+                # PLAIN FILE: Incremental reading from last position
+                last_pos = self.file_tracker.get_last_position(key)
+                size_now = log_file_path.stat().st_size
+                if size_now < last_pos:
+                    logger.info(f"📄 File {log_file_path.name} appears rotated, resetting position")
+                    last_pos = 0
+                if size_now <= last_pos:
+                    return pd.DataFrame()
+
+                # Discover header (and cache it)
+                header = self._zeek_headers.get(key)
+                if not header:
+                    with open(log_file_path, "rb") as fh:
+                        head = fh.read(64*1024).decode("utf-8", errors="ignore")
+                    for line in head.splitlines():
+                        if line.startswith("#fields"):
+                            header = line.strip().split("\t")[1:]
+                            self._zeek_headers[key] = header
+                            break
+                    if not header:
+                        header = None  # possibly NDJSON
+
+                # Read bytes chunk from current position
+                with open(log_file_path, "rb") as fb:
+                    fb.seek(last_pos)
+                    raw = fb.read(self.max_bytes_per_pass)
+                    if not raw:
+                        return pd.DataFrame()
+
+                if key in self._leftover_bytes and self._leftover_bytes[key]:
+                    raw = self._leftover_bytes[key] + raw
+                    self._leftover_bytes[key] = b""
+
+                cut = raw.rfind(b"\n")
+                if cut == -1:
+                    self._leftover_bytes[key] = raw
+                    return pd.DataFrame()
+
+                block_bytes = raw[:cut]
+                leftover    = raw[cut+1:]
+                self._leftover_bytes[key] = leftover
+                new_pos = last_pos + len(block_bytes) + 1
+                self.file_tracker.update_position(key, new_pos)
+
+                text = block_bytes.decode("utf-8", errors="ignore")
+
+                if header:
+                    # Optional: usecols only if these columns exist
+                    usecols = None
+                    if want:
+                        usecols = [c for c in header if c in want] or None
+
+                    df = pd.read_csv(
+                        io.StringIO(text),
+                        sep="\t",
+                        header=None,
+                        names=header,
+                        comment="#",
+                        engine="c",
+                        dtype=str,
+                        na_filter=False,
+                        usecols=usecols
+                    )
+                    logger.info(f"📖 Read {len(df)} new lines from {log_file_path.name}"
+                                f"{' (capped)' if (new_pos < size_now) else ''}")
+                    return df
+
+                # Fallback: NDJSON
+                df_json = self._parse_ndjson_chunk(text)
+                if not df_json.empty:
+                    for c in ("id.resp_p","resp_p","id.orig_p","orig_p"):
+                        if c in df_json.columns:
+                            df_json[c] = pd.to_numeric(df_json[c], errors="coerce")
+                    logger.info(f"📖 Read {len(df_json)} new JSON lines from {log_file_path.name}")
+                    return df_json
 
             logger.warning(f"⚠️ Could not parse {log_file_path.name} as TSV (no #fields) or JSON")
             return pd.DataFrame()
@@ -1328,380 +2487,102 @@ class LiveAnomalyDetector:
     
     def extract_features_for_detection(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
         """
-        Extract features for anomaly detection based on specific protocol requirements.
+        Extract features for anomaly detection using the SAME features the model was trained on.
+        Uses feature_columns from model metadata to ensure perfect alignment.
+
+        CRITICAL FIX: Previously used hardcoded protocol-specific features that didn't match training.
+        Now uses stored feature_columns from comprehensive_thresholds.json (same as training).
         """
-        features_df = df.copy()
-        common_features = []
-        
-        # Protocol-specific feature extraction based on your requirements
-        if protocol == 'conn':
-            # CONN.LOG - Key fields for detection
-            numeric_features = ['duration', 'orig_bytes', 'resp_bytes', 'orig_pkts', 'resp_pkts', 
-                              'orig_ip_bytes', 'resp_ip_bytes', 'id.resp_p']
-            categorical_features = ['proto', 'service', 'conn_state']
-            text_features = ['id.orig_h', 'id.resp_h']
-            
-            # Additional derived features for conn
-            if 'duration' in features_df.columns and 'orig_pkts' in features_df.columns:
-                features_df['bytes_per_packet'] = features_df['orig_bytes'] / (features_df['orig_pkts'] + 1)
-                common_features.append('bytes_per_packet')
-            
-            if 'conn_state' in features_df.columns:
-                # Flag suspicious connection states
-                features_df['suspicious_state'] = features_df['conn_state'].isin(['S0', 'REJ', 'RSTO', 'RSTOS0']).astype(int)
-                common_features.append('suspicious_state')
-            
-        elif protocol == 'ntlm':
-            # NTLM.LOG - Authentication anomalies
-            numeric_features = ['id.resp_p']
-            categorical_features = ['success']
-            text_features = ['id.orig_h', 'id.resp_h', 'username', 'hostname', 'domainname', 
-                           'server_nb_computer_name', 'server_dns_computer_name']
-            
-            # Flag suspicious patterns
-            if 'username' in features_df.columns:
-                features_df['service_account'] = features_df['username'].str.contains('svc_|service|admin', case=False).astype(int)
-                common_features.append('service_account')
-            
-            if 'success' in features_df.columns:
-                features_df['auth_failure'] = (features_df['success'] == False).astype(int)
-                common_features.append('auth_failure')
-            
-        elif protocol == 'quic':
-            # QUIC.LOG - Protocol misuse
-            numeric_features = ['id.resp_p']
-            text_features = ['id.orig_h', 'id.resp_h']
-            
-            # Flag non-standard ports
-            if 'id.resp_p' in features_df.columns:
-                features_df['non_standard_port'] = (features_df['id.resp_p'] != 443).astype(int)
-                common_features.append('non_standard_port')
-            
-        elif protocol == 'sip':
-            # SIP.LOG - VoIP anomalies
-            numeric_features = ['id.orig_p', 'id.resp_p', 'response_body_len']
-            categorical_features = ['method']
-            text_features = ['id.orig_h', 'id.resp_h', 'user_agent', 'status_msg']
-            
-            # Flag suspicious SIP methods
-            if 'method' in features_df.columns:
-                features_df['suspicious_method'] = features_df['method'].isin(['OPTIONS', 'INVITE']).astype(int)
-                common_features.append('suspicious_method')
-            
-            if 'id.resp_p' in features_df.columns:
-                features_df['non_standard_sip_port'] = (features_df['id.resp_p'] != 5060).astype(int)
-                common_features.append('non_standard_sip_port')
-            
-        elif protocol == 'smtp':
-            # SMTP.LOG - Email anomalies
-            text_features = ['id.orig_h', 'id.resp_h', 'from', 'to', 'mailfrom', 'rcptto', 'user_agent']
-            
-            # Flag external recipients
-            if 'to' in features_df.columns:
-                features_df['external_recipient'] = features_df['to'].str.contains('@').astype(int)
-                common_features.append('external_recipient')
-            
-        elif protocol == 'software':
-            # SOFTWARE.LOG - New software detection
-            text_features = ['host', 'software_type', 'name', 'version']
-            
-            # Flag new software types
-            if 'software_type' in features_df.columns:
-                features_df['new_software_type'] = 1  # Will be used for frequency analysis
-                common_features.append('new_software_type')
-            
-        elif protocol == 'ssh':
-            # SSH.LOG - Authentication anomalies
-            numeric_features = ['id.resp_p', 'auth_attempts']
-            categorical_features = ['auth_success']
-            text_features = ['id.orig_h', 'id.resp_h']
-            
-            # Flag brute force attempts
-            if 'auth_attempts' in features_df.columns:
-                features_df['high_auth_attempts'] = (features_df['auth_attempts'] > 5).astype(int)
-                common_features.append('high_auth_attempts')
-            
-            if 'auth_success' in features_df.columns:
-                features_df['auth_failure'] = (features_df['auth_success'] == False).astype(int)
-                common_features.append('auth_failure')
-            
-            if 'id.resp_p' in features_df.columns:
-                features_df['non_standard_ssh_port'] = (features_df['id.resp_p'] != 22).astype(int)
-                common_features.append('non_standard_ssh_port')
-            
-        elif protocol == 'tunnel':
-            # TUNNEL.LOG - Tunneling anomalies
-            text_features = ['id.orig_h', 'id.resp_h']
-            categorical_features = ['tunnel_type']
-            
-            # Flag unusual tunnel types
-            if 'tunnel_type' in features_df.columns:
-                features_df['rare_tunnel_type'] = features_df['tunnel_type'].isin(['IPIP', 'VXLAN', 'L2TP']).astype(int)
-                common_features.append('rare_tunnel_type')
-            
-        elif protocol == 'websocket':
-            # WEBSOCKET.LOG - WebSocket anomalies
-            numeric_features = ['id.resp_p']
-            text_features = ['id.orig_h', 'id.resp_h', 'key', 'origin']
-            
-            # Flag suspicious ports
-            if 'id.resp_p' in features_df.columns:
-                features_df['suspicious_ws_port'] = features_df['id.resp_p'].isin([8080, 4444, 9001, 53]).astype(int)
-                common_features.append('suspicious_ws_port')
-            
-        elif protocol == 'x509':
-            # X509.LOG - Certificate anomalies
-            text_features = ['issuer', 'key_length', 'not_valid_after', 'not_valid_before', 'origin']
-            
-            # Flag weak keys
-            if 'key_length' in features_df.columns:
-                features_df['weak_key'] = features_df['key_length'].astype(str).str.isdigit().astype(int) & \
-                                        (pd.to_numeric(features_df['key_length'], errors='coerce') < 2048).astype(int)
-                common_features.append('weak_key')
-            
-        elif protocol == 'dhcp':
-            # DHCP.LOG - Network anomalies
-            text_features = ['client_addr', 'server_addr', 'mac', 'host_name', 'client_fqdn', 'assigned_addr']
-            numeric_features = ['lease_time']
-            
-            # Flag unusual lease times
-            if 'lease_time' in features_df.columns:
-                features_df['unusual_lease'] = (pd.to_numeric(features_df['lease_time'], errors='coerce') > 86400).astype(int)
-                common_features.append('unusual_lease')
-            
-        elif protocol == 'dpd':
-            # DPD.LOG - Protocol detection anomalies
-            numeric_features = ['id.resp_p']
-            categorical_features = ['proto', 'analyzer']
-            text_features = ['id.orig_h', 'id.resp_h']
-            
-            # Flag protocol mismatches
-            if 'analyzer' in features_df.columns:
-                features_df['no_analyzer'] = features_df['analyzer'].isna().astype(int)
-                common_features.append('no_analyzer')
-            
-        elif protocol == 'files':
-            # FILES.LOG - File transfer anomalies
-            numeric_features = ['total_bytes', 'missing_bytes', 'extracted_size', 'overflow_bytes']
-            categorical_features = ['source', 'mime_type']
-            text_features = ['rx_hosts', 'analyzers', 'sha256']
-            
-            # Flag suspicious file types
-            if 'mime_type' in features_df.columns:
-                features_df['suspicious_mime'] = features_df['mime_type'].str.contains('exe|zip|vbs|scr', case=False).astype(int)
-                common_features.append('suspicious_mime')
-            
-            # Flag large files
-            if 'total_bytes' in features_df.columns:
-                features_df['large_file'] = (pd.to_numeric(features_df['total_bytes'], errors='coerce') > 10000000).astype(int)
-                common_features.append('large_file')
-            
-        elif protocol == 'ftp':
-            # FTP.LOG - FTP anomalies
-            numeric_features = ['id.resp_p', 'file_size']
-            categorical_features = ['reply_code']
-            text_features = ['id.orig_h', 'id.resp_h', 'user', 'arg', 'mime_type']
-            
-            # Flag suspicious reply codes
-            if 'reply_code' in features_df.columns:
-                features_df['error_reply'] = features_df['reply_code'].str.startswith('5').astype(int)
-                common_features.append('error_reply')
-            
-        elif protocol == 'http':
-            # HTTP.LOG - Web anomalies
-            numeric_features = ['id.resp_p', 'trans_depth', 'request_body_len', 'status_code']
-            categorical_features = ['method', 'status_code']
-            text_features = ['id.orig_h', 'id.resp_h', 'host', 'user_agent', 'referrer', 'username']
-            
-            # Flag suspicious HTTP methods
-            if 'method' in features_df.columns:
-                features_df['suspicious_method'] = features_df['method'].isin(['PUT', 'DELETE', 'OPTIONS']).astype(int)
-                common_features.append('suspicious_method')
-            
-            # Flag suspicious ports
-            if 'id.resp_p' in features_df.columns:
-                features_df['suspicious_http_port'] = features_df['id.resp_p'].isin([4444, 8080, 53]).astype(int)
-                common_features.append('suspicious_http_port')
-            
-            # Flag large POST requests (potential exfiltration)
-            if 'request_body_len' in features_df.columns:
-                features_df['large_post'] = (pd.to_numeric(features_df['request_body_len'], errors='coerce') > 1000000).astype(int)
-                common_features.append('large_post')
-            
-        elif protocol == 'kerberos':
-            # KERBEROS.LOG - Authentication anomalies
-            categorical_features = ['request_type', 'service', 'success']
-            text_features = ['id.orig_h', 'id.resp_h', 'error_msg', 'username']
-            
-            # Flag authentication failures
-            if 'success' in features_df.columns:
-                features_df['auth_failure'] = (features_df['success'] == False).astype(int)
-                common_features.append('auth_failure')
-            
-        elif protocol == 'syslog':
-            # SYSLOG.LOG - System log anomalies
-            numeric_features = ['id.resp_p']
-            text_features = ['id.orig_h', 'id.resp_h']
-            
-            # Flag non-standard syslog ports
-            if 'id.resp_p' in features_df.columns:
-                features_df['non_standard_syslog_port'] = (features_df['id.resp_p'] != 514).astype(int)
-                common_features.append('non_standard_syslog_port')
-            
-        elif protocol == 'snmp':
-            # SNMP.LOG - Network management anomalies
-            numeric_features = ['id.resp_p', 'get_requests', 'get_bulk_requests', 'get_responses', 'set_requests']
-            categorical_features = ['version', 'community']
-            text_features = ['id.orig_h', 'id.resp_h']
-            
-            # Flag weak community strings
-            if 'community' in features_df.columns:
-                features_df['weak_community'] = features_df['community'].isin(['public', 'private']).astype(int)
-                common_features.append('weak_community')
-            
-            # Flag SET requests (write operations)
-            if 'set_requests' in features_df.columns:
-                features_df['has_set_requests'] = (pd.to_numeric(features_df['set_requests'], errors='coerce') > 0).astype(int)
-                common_features.append('has_set_requests')
-            
-        elif protocol == 'ntp':
-            # NTP.LOG - Time synchronization anomalies
-            numeric_features = ['version', 'mode', 'stratum', 'poll']
-            text_features = ['id.orig_h', 'id.resp_h']
-            
-            # Flag unusual stratum values
-            if 'stratum' in features_df.columns:
-                features_df['unusual_stratum'] = (pd.to_numeric(features_df['stratum'], errors='coerce') > 4).astype(int)
-                common_features.append('unusual_stratum')
-            
-        elif protocol == 'mysql':
-            # MYSQL.LOG - Database anomalies
-            numeric_features = ['id.resp_p', 'rows', 'response_size']
-            categorical_features = ['cmd', 'success']
-            text_features = ['id.orig_h', 'id.resp_h', 'arg']
-            
-            # Flag suspicious commands
-            if 'cmd' in features_df.columns:
-                features_df['suspicious_cmd'] = features_df['cmd'].isin(['drop', 'load', 'outfile']).astype(int)
-                common_features.append('suspicious_cmd')
-            
-            # Flag non-standard MySQL ports
-            if 'id.resp_p' in features_df.columns:
-                features_df['non_standard_mysql_port'] = (features_df['id.resp_p'] != 3306).astype(int)
-                common_features.append('non_standard_mysql_port')
-            
-        elif protocol == 'ldap':
-            # LDAP.LOG - Directory service anomalies
-            numeric_features = ['id.resp_p', 'rows', 'response_size']
-            categorical_features = ['opcode', 'result_code']
-            text_features = ['id.orig_h', 'id.resp_h', 'result_msg']
-            
-            # Flag failed operations
-            if 'result_code' in features_df.columns:
-                features_df['failed_operation'] = (pd.to_numeric(features_df['result_code'], errors='coerce') != 0).astype(int)
-                common_features.append('failed_operation')
-            
-            # Flag non-standard LDAP ports
-            if 'id.resp_p' in features_df.columns:
-                features_df['non_standard_ldap_port'] = ~features_df['id.resp_p'].isin([389, 636]).astype(int)
-                common_features.append('non_standard_ldap_port')
-            
-        elif protocol == 'ldap_search':
-            # LDAP_SEARCH.LOG - Search anomalies
-            numeric_features = ['id.resp_p']
-            categorical_features = ['scope', 'deref']
-            text_features = ['id.orig_h', 'id.resp_h', 'attributes', 'base_object', 'filter', 'extensions']
-            
-            # Flag broad searches
-            if 'scope' in features_df.columns:
-                features_df['broad_scope'] = (features_df['scope'] == 'subtree').astype(int)
-                common_features.append('broad_scope')
-            
-        elif protocol == 'known_services':
-            # KNOWN_SERVICES.LOG - Service discovery anomalies
-            text_features = ['host', 'port_proto', 'service']
-            
-            # Flag new services
-            features_df['new_service'] = 1  # Will be used for frequency analysis
-            common_features.append('new_service')
-            
-        # Default feature extraction for remaining protocols
-        else:
-            # Generic feature extraction for unknown protocols
-            logger.info(f"🔧 Using default feature extraction for {protocol}")
-            
-            # Default numeric features
-            numeric_features = []
-            categorical_features = []
-            text_features = []
-            
-            # Try to identify common fields
-            if 'duration' in features_df.columns:
-                numeric_features.append('duration')
-            if 'orig_bytes' in features_df.columns:
-                numeric_features.append('orig_bytes')
-            if 'resp_bytes' in features_df.columns:
-                numeric_features.append('resp_bytes')
-            if 'id.resp_p' in features_df.columns:
-                numeric_features.append('id.resp_p')
-            if 'id.orig_p' in features_df.columns:
-                numeric_features.append('id.orig_p')
-            
-            # Common categorical fields
-            if 'proto' in features_df.columns:
-                categorical_features.append('proto')
-            if 'service' in features_df.columns:
-                categorical_features.append('service')
-            if 'success' in features_df.columns:
-                categorical_features.append('success')
-            
-            # Common text fields
-            if 'id.orig_h' in features_df.columns:
-                text_features.append('id.orig_h')
-            if 'id.resp_h' in features_df.columns:
-                text_features.append('id.resp_h')
-            if 'host' in features_df.columns:
-                text_features.append('host')
-            if 'user_agent' in features_df.columns:
-                text_features.append('user_agent')
-        
-        # Convert numeric features
-        for col in numeric_features:
-            if col in features_df.columns:
-                features_df[col] = pd.to_numeric(features_df[col], errors='coerce').fillna(0)
-                common_features.append(col)
-        
-        # Categorical features (one-hot encoding)
-        for col in categorical_features:
-            if col in features_df.columns:
-                dummies = pd.get_dummies(features_df[col], prefix=col)
-                features_df = pd.concat([features_df, dummies], axis=1)
-                common_features.extend(dummies.columns.tolist())
-        
-        # Text features (length extraction)
-        for col in text_features:
-            if col in features_df.columns:
-                features_df[f'{col}_length'] = features_df[col].astype(str).str.len().fillna(0)
-                common_features.append(f'{col}_length')
-        
-        # Fallback: use all numeric columns if no features extracted
-        if not common_features:
-            numeric_cols = features_df.select_dtypes(include=[np.number]).columns.tolist()
-            if numeric_cols:
-                common_features = numeric_cols
-            else:
-                # Extract length features from all text columns
-                text_cols = features_df.select_dtypes(include=['object']).columns.tolist()
-                for col in text_cols:
-                    if col not in common_features:
-                        features_df[f'{col}_length'] = features_df[col].astype(str).str.len().fillna(0)
-                        common_features.append(f'{col}_length')
-        
-        if common_features:
-            return features_df[common_features]
-        else:
+        # Get the expected features from the loaded model metadata
+        if protocol not in self.models:
+            logger.warning(f"⚠️ No trained model found for {protocol}")
             return pd.DataFrame()
 
+        expected_features = self.models[protocol].get('feature_columns', [])
+
+        if not expected_features:
+            logger.warning(f"⚠️ No feature_columns in model metadata for {protocol}")
+            return pd.DataFrame()
+
+        logger.debug(f"[{protocol}] Extracting {len(expected_features)} features from model metadata")
+
+        # Build feature DataFrame using the same extraction logic as training
+        # Feature naming conventions from zeek_data_processor.py:
+        # - {protocol}_numeric_{field} - numerical features
+        # - {protocol}_strlen_{field} - string length features
+        # - {protocol}_large_transfer_{field} - large value flags
+
+        feature_data = {}
+        LARGE_VALUE_THRESHOLD = 1_000_000_000  # Same as training
+
+        for feat_name in expected_features:
+            # Extract numeric features
+            if feat_name.startswith(f"{protocol}_numeric_"):
+                field = feat_name.replace(f"{protocol}_numeric_", "")
+
+                if field in df.columns:
+                    # Convert to numeric, same as training
+                    values = pd.to_numeric(df[field], errors='coerce').fillna(0)
+
+                    # Apply log scaling to large values (same as training)
+                    large_mask = values > LARGE_VALUE_THRESHOLD
+                    if large_mask.any():
+                        processed = values.copy()
+                        processed[large_mask] = np.log2(values[large_mask] + 1)
+                        feature_data[feat_name] = processed
+                    else:
+                        feature_data[feat_name] = values
+                else:
+                    # Field missing - use zeros (same as training fallback)
+                    feature_data[feat_name] = np.zeros(len(df))
+
+            # Extract string length features
+            elif feat_name.startswith(f"{protocol}_strlen_"):
+                field = feat_name.replace(f"{protocol}_strlen_", "")
+
+                if field in df.columns:
+                    # Calculate string length
+                    feature_data[feat_name] = df[field].astype(str).str.len().fillna(0)
+                else:
+                    feature_data[feat_name] = np.zeros(len(df))
+
+            # Extract large transfer flags
+            elif feat_name.startswith(f"{protocol}_large_transfer_"):
+                field = feat_name.replace(f"{protocol}_large_transfer_", "")
+
+                if field in df.columns:
+                    values = pd.to_numeric(df[field], errors='coerce').fillna(0)
+                    feature_data[feat_name] = (values > LARGE_VALUE_THRESHOLD).astype(int)
+                else:
+                    feature_data[feat_name] = np.zeros(len(df))
+
+            # Unknown feature type - use zeros as fallback
+            else:
+                logger.debug(f"[{protocol}] Unknown feature type: {feat_name}, using zeros")
+                feature_data[feat_name] = np.zeros(len(df))
+
+        # Create DataFrame with features in the exact order expected by the model
+        features_df = pd.DataFrame(feature_data, columns=expected_features)
+
+        # Final safety: replace inf/-inf with 0, fillna
+        features_df = features_df.replace([np.inf, -np.inf], 0.0).fillna(0.0)
+
+        logger.debug(f"[{protocol}] Extracted feature matrix shape: {features_df.shape}")
+
+        return features_df
+
+    # ==================================================================================
+    # REMOVED: 380+ lines of hardcoded protocol-specific feature extraction
+    # Previously had hardcoded features for: conn, ntlm, quic, sip, smtp, software,
+    # ssh, tunnel, websocket, x509, dhcp, dpd, etc.
+    #
+    # WHY REMOVED: These hardcoded features didn't match what models were trained on,
+    # causing feature mismatch errors. Models are now trained using features from
+    # comprehensive_thresholds.json, so detection must use the same features.
+    # ==================================================================================
+
+    # The old 380-line hardcoded implementation has been removed and replaced with
+    # the metadata-based approach above that uses self.models[protocol]['feature_columns']
     def _calculate_severity(self, row: pd.Series) -> str:
         """Calculate severity based on anomaly scores"""
         score_svm = float(row.get('anomaly_score_svm', 0))
@@ -1717,6 +2598,16 @@ class LiveAnomalyDetector:
             return 'medium'
         else:
             return 'low'
+
+    def _is_valid_ip(self, ip_str: str) -> bool:
+        """Check if string is valid IP address"""
+        if not ip_str:
+            return False
+        try:
+            ipaddress.ip_address(ip_str)
+            return True
+        except:
+            return False
 
     def detect_anomalies(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
         """
@@ -1737,26 +2628,41 @@ class LiveAnomalyDetector:
                 try:
                     rule_hits = self.rules_engine.process(protocol, df, source="live")
                     if rule_hits is not None and not rule_hits.empty:
-                        ts = utc_iso()
-                        out_csv = self.out_dir / f"rules_{protocol}_{ts.replace(':','').replace('-','').replace('Z','')}.csv"
-                        rule_hits.to_csv(out_csv, index=False)
-                        logger.warning(f"🚨 Rules fired for {protocol}: {len(rule_hits)} rows -> {out_csv}")
+                        # CSV OUTPUT DISABLED - PostgreSQL only
+                        # ts = utc_iso()
+                        # out_csv = self.out_dir / f"rules_{protocol}_{ts.replace(':','').replace('-','').replace('Z','')}.csv"
+                        # rule_hits.to_csv(out_csv, index=False)
+                        logger.warning(f"🚨 Rules fired for {protocol}: {len(rule_hits)} rows")
 
                         # Save rule detections to PostgreSQL
                         if self.use_database and self.db:
                             try:
                                 for _, row in rule_hits.iterrows():
+                                    # ✅ VALIDATION: Both IPs must be valid
+                                    source_ip = row.get('orig_h')
+                                    dest_ip = row.get('resp_h')
+
+                                    valid_source_ip = source_ip and self._is_valid_ip(str(source_ip))
+                                    valid_dest_ip = dest_ip and self._is_valid_ip(str(dest_ip))
+
+                                    # Skip if EITHER IP is missing or invalid
+                                    if not valid_source_ip or not valid_dest_ip:
+                                        logger.debug(f"⚠️ Skipping heuristic detection - need both valid IPs (source: '{source_ip}', dest: '{dest_ip}')")
+                                        continue
+
                                     details_dict = {k: str(v) for k, v in row.to_dict().items()}
                                     details_dict['use_case'] = row.get('use_case') or row.get('rule_name') or 'unknown'
-                                    details_dict['matched_rules'] = row.get('matched_rules', [])
+                                    # Convert matched_rules to string for JSON serialization
+                                    matched_rules = row.get('matched_rules', [])
+                                    details_dict['matched_rules'] = str(matched_rules) if isinstance(matched_rules, list) else str(matched_rules)
 
                                     self.db.insert_heuristic_detection(
                                         detection_type=row.get('use_case') or row.get('rule_name') or 'rule_based',
-                                        timestamp=row.get('ts') or utc_iso(),
+                                        timestamp=row.get('ts') or time.time(),
                                         protocol=protocol,
-                                        source_ip=row.get('orig_h'),
-                                        dest_ip=row.get('resp_h'),
-                                        severity=row.get('severity', 'medium'),
+                                        source_ip=source_ip,
+                                        dest_ip=dest_ip,
+                                        severity=row.get('severity') or 'medium',  # Ensure never NULL
                                         details=details_dict
                                     )
                                 logger.info(f"[OK] Saved {len(rule_hits)} rule detections to PostgreSQL")
@@ -1795,7 +2701,7 @@ class LiveAnomalyDetector:
 
             for start in range(0, n, CHUNK):
                 stop = min(start + CHUNK, n)
-                Xs = scaler.transform(X.iloc[start:stop])
+                Xs = scaler.transform(X.iloc[start:stop].values)  # Convert to numpy to avoid sklearn warning
 
                 # Scores (höher = anomaler)
                 s_if = -(iso.score_samples(Xs) if hasattr(iso, "score_samples") else iso.decision_function(Xs))
@@ -1852,69 +2758,104 @@ class LiveAnomalyDetector:
             except Exception:
                 logger.exception("[DRIFT] maybe_trigger_retrain failed")
 
-            # 7) Persist ML-Alerts (PostgreSQL + CSV + SQLite)
+            # 7) Persist ML-Alerts (PostgreSQL only - CSV disabled)
             if not anomalies_df.empty:
-                ts = utc_iso().replace(":", "").replace("-", "").replace("Z", "")
-                out_csv = self.out_dir / f"anomalies_{protocol}_{ts}.csv"
-                anomalies_df.to_csv(out_csv, index=False)
+                # CSV OUTPUT DISABLED - PostgreSQL only
+                # ts = utc_iso().replace(":", "").replace("-", "").replace("Z", "")
+                # out_csv = self.out_dir / f"anomalies_{protocol}_{ts}.csv"
+                # anomalies_df.to_csv(out_csv, index=False)
 
                 # Save to PostgreSQL
                 if self.use_database and self.db:
                     try:
+                        saved_count = 0
+                        skipped_count = 0
                         for _, row in anomalies_df.iterrows():
+                            # Convert float timestamp to datetime (SAME as anomaly_detector.py)
+                            ts_float = float(row.get('ts')) if row.get('ts') else time.time()
+                            ts_datetime = datetime.fromtimestamp(ts_float)
+
+                            # ✅ VALIDATION: Both IPs must be valid
+                            source_ip = row.get('id.orig_h') or row.get('orig_h')
+                            dest_ip = row.get('id.resp_h') or row.get('resp_h')
+
+                            valid_source_ip = source_ip and self._is_valid_ip(str(source_ip))
+                            valid_dest_ip = dest_ip and self._is_valid_ip(str(dest_ip))
+
+                            # Skip if EITHER IP is missing or invalid
+                            if not valid_source_ip or not valid_dest_ip:
+                                logger.debug(f"⚠️ Skipping ML anomaly - need both valid IPs (source: '{source_ip}', dest: '{dest_ip}')")
+                                skipped_count += 1
+                                continue
+
+                            # Helper to safely get port values, handling "-" (Zeek placeholder)
+                            def safe_port(val):
+                                if val is None or val == '-' or val == '':
+                                    return 0
+                                try:
+                                    return int(val)
+                                except (ValueError, TypeError):
+                                    return 0
+
                             self.db.insert_anomaly(
-                                timestamp=row.get('ts') or utc_iso(),
+                                timestamp=ts_datetime,
                                 protocol=protocol,
                                 detection_method='ml_hybrid',
                                 severity=self._calculate_severity(row),
-                                source_ip=row.get('id.orig_h') or row.get('orig_h'),
-                                dest_ip=row.get('id.resp_h') or row.get('resp_h'),
-                                source_port=int(row.get('id.orig_p') or row.get('orig_p') or 0),
-                                dest_port=int(row.get('id.resp_p') or row.get('resp_p') or 0),
+                                source_ip=source_ip,
+                                dest_ip=dest_ip,
+                                source_port=safe_port(row.get('id.orig_p') or row.get('orig_p')),
+                                dest_port=safe_port(row.get('id.resp_p') or row.get('resp_p')),
                                 anomaly_type='ml_detection',
                                 if_score=float(row.get('anomaly_score_if', 0)),
                                 slips_score=float(row.get('anomaly_score_svm', 0)),
                                 explanation=f"IF: {row.get('anomaly_score_if', 0):.4f}, SLIPS: {row.get('anomaly_score_svm', 0):.4f}",
-                                raw_log_data={k: str(v) for k, v in row.to_dict().items()}
+                                raw_log_data={k: str(v) for k, v in row.to_dict().items()},
+                                source_file=getattr(self, 'current_source_file', None)
                             )
-                        logger.info(f"[OK] Saved {len(anomalies_df)} anomalies to PostgreSQL for {protocol}")
+                            saved_count += 1
+
+                        if skipped_count > 0:
+                            logger.info(f"[OK] Saved {saved_count} anomalies to PostgreSQL for {protocol} (skipped {skipped_count} without valid IPs)")
+                        else:
+                            logger.info(f"[OK] Saved {saved_count} anomalies to PostgreSQL for {protocol}")
                     except Exception as e:
                         logger.error(f"[ERROR] Failed to save anomalies to database: {e}")
 
-                # Save to SQLite (existing code)
-                try:
-                    db = getattr(self.rules_engine, "db", None)
-                    if db is not None:
-                        cur = db.cursor()
-                        cur.execute("""
-                            CREATE TABLE IF NOT EXISTS alerts_ml(
-                              id INTEGER PRIMARY KEY AUTOINCREMENT,
-                              ts TEXT, protocol TEXT,
-                              orig_h TEXT, resp_h TEXT, resp_p INTEGER,
-                              score_if REAL, score_svm REAL
-                            )
-                        """)
+                # POSTGRESQL ONLY: Save ML anomaly alerts to PostgreSQL
+                if DB_AVAILABLE and self.db:
+                    try:
                         get = lambda r, k: r.get(k) if k in anomalies_df.columns else None
-                        rows = []
                         for _, r in anomalies_df.iterrows():
                             ts_val = str(get(r, "ts") or utc_iso())
-                            orig_h = str(get(r, "id.orig_h") or get(r, "orig_h") or "")
-                            resp_h = str(get(r, "id.resp_h") or get(r, "resp_h") or "")
+                            orig_h = str(get(r, "id.orig_h") or get(r, "orig_h") or "").strip()
+                            resp_h = str(get(r, "id.resp_h") or get(r, "resp_h") or "").strip()
+
+                            # Convert empty strings or "-" (Zeek placeholder) to None for INET columns
+                            orig_h = orig_h if orig_h and orig_h != '-' else None
+                            resp_h = resp_h if resp_h and resp_h != '-' else None
+
+                            # Skip if IPs are NULL (alerts_ml schema requires NOT NULL)
+                            if not orig_h or not resp_h:
+                                continue
+
                             resp_p = pd.to_numeric(get(r, "id.resp_p") or get(r, "resp_p"), errors="coerce")
                             resp_p = int(resp_p) if pd.notna(resp_p) else -1
                             score_if = float(get(r, "anomaly_score_if") or 0.0)
                             score_svm = float(get(r, "anomaly_score_svm") or 0.0)
-                            rows.append((ts_val, protocol, orig_h, resp_h, resp_p, score_if, score_svm))
-                        if rows:
-                            cur.executemany(
-                                "INSERT INTO alerts_ml(ts, protocol, orig_h, resp_h, resp_p, score_if, score_svm) "
-                                "VALUES (?,?,?,?,?,?,?)", rows
-                            )
-                            db.commit()
-                except Exception:
-                    logger.exception("[SQL] writing alerts_ml failed")
 
-                logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol} -> {out_csv}")
+                            with self.db.get_connection() as pg_conn:
+                                with pg_conn.cursor() as pg_cur:
+                                    pg_cur.execute("""
+                                        INSERT INTO alerts_ml (ts, protocol, orig_h, resp_h, resp_p, score_if, score_svm)
+                                        VALUES (to_timestamp(%s), %s, %s, %s, %s, %s, %s)
+                                    """, (ts_val, protocol, orig_h, resp_h, resp_p, score_if, score_svm))
+                                pg_conn.commit()
+                        logger.info(f"[OK] Saved {len(anomalies_df)} ML alerts to PostgreSQL alerts_ml table")
+                    except Exception as e:
+                        logger.error(f"❌ Failed to save alerts_ml to PostgreSQL: {e}")
+
+                logger.info(f"🚨 Found {len(anomalies_df)} anomalies in {protocol} (saved to PostgreSQL)")
 
             # Clean up temporary columns from original df
             df.drop(columns=['anomaly_score_if', 'anomaly_score_svm', 'is_anomaly', 'protocol', 'detection_time'], inplace=True, errors='ignore')
@@ -1927,6 +2868,7 @@ class LiveAnomalyDetector:
 
         except Exception as e:
             logger.error(f"❌ Error detecting anomalies for {protocol}: {e}")
+            logger.exception("Full traceback:")
             return pd.DataFrame()
 
     def detect_zero_day(self, df: pd.DataFrame, protocol: str) -> pd.DataFrame:
@@ -1965,8 +2907,8 @@ class LiveAnomalyDetector:
             if X.empty:
                 return pd.DataFrame()
 
-            # Scale features
-            X_scaled = scaler.transform(X)
+            # Scale features (convert to numpy to avoid sklearn warning about feature names)
+            X_scaled = scaler.transform(X.values)
 
             # Get anomaly scores (negative = more anomalous)
             iso_scores = -iso.decision_function(X_scaled)
@@ -2008,8 +2950,12 @@ class LiveAnomalyDetector:
                         raw_data['zero_day_score'] = float(row['zero_day_score'])
                         raw_data['zero_day_confidence'] = float(row['zero_day_confidence'])
 
+                        # Convert float timestamp to datetime (SAME as anomaly_detector.py)
+                        ts_float = float(row.get('ts')) if row.get('ts') else (float(row.get('detection_time')) if row.get('detection_time') else time.time())
+                        ts_datetime = datetime.fromtimestamp(ts_float)
+
                         self.db.insert_anomaly(
-                            timestamp=row.get('ts') or row.get('detection_time'),
+                            timestamp=ts_datetime,
                             protocol=protocol,
                             detection_method='zero_day_slips',
                             severity='critical',  # Zero-day = critical
@@ -2020,22 +2966,25 @@ class LiveAnomalyDetector:
                             anomaly_type='zero_day',
                             slips_score=float(row['zero_day_score']),
                             explanation=f"Zero-day detection: score={row['zero_day_score']:.4f}, confidence={row['zero_day_confidence']:.4f}",
-                            raw_log_data=raw_data
+                            raw_log_data=raw_data,
+                            source_file=getattr(self, 'current_source_file', None)
                         )
                     logger.info(f"[OK] Saved {len(zero_day_df)} zero-day detections to PostgreSQL")
                 except Exception as e:
                     logger.error(f"[ERROR] Failed to save zero-day detections: {e}")
 
-            # Also save to CSV for review
-            ts = utc_iso()
-            out_csv = self.out_dir / f"zero_day_{protocol}_{ts.replace(':','').replace('-','').replace('Z','')}.csv"
-            zero_day_df.to_csv(out_csv, index=False)
-            logger.warning(f"🚨 Zero-day detections saved to: {out_csv}")
+            # CSV OUTPUT DISABLED - PostgreSQL only
+            # ts = utc_iso()
+            # out_csv = self.out_dir / f"zero_day_{protocol}_{ts.replace(':','').replace('-','').replace('Z','')}.csv"
+            # zero_day_df.to_csv(out_csv, index=False)
+            if len(zero_day_df) > 0:
+                logger.warning(f"🚨 {len(zero_day_df)} zero-day detections saved to PostgreSQL")
 
             return zero_day_df
 
         except Exception as e:
             logger.error(f"❌ Zero-day detection failed for {protocol}: {e}")
+            logger.exception("Full traceback:")
             return pd.DataFrame()
 
 
@@ -2043,56 +2992,116 @@ class LiveAnomalyDetector:
         """
         Process a single log file for anomaly detection.
         Uses incremental reading to only process new lines.
+
+        For compressed files (.log.gz), processes in chunks to avoid memory issues during testing.
+        For normal .log files, uses existing incremental logic (client workflow - unchanged).
         """
         # Extract protocol from filename
         protocol = log_file_path.name.split('.')[0]
-        
+
+        # Track current source file for anomaly traceability
+        self.current_source_file = str(log_file_path.name)
+
         logger.info(f"🔍 Processing {protocol} log: {log_file_path.name}")
-        
-        # Read only new lines from log file
+
+        # Read file (incremental for .log, full for .log.gz)
         df = self.read_zeek_log_incremental(log_file_path)
-        
+
         if df.empty:
             logger.debug(f"⏭️ No new content in {log_file_path.name}")
             return
-        
-        # Detect anomalies
-        anomalies_df = self.detect_anomalies(df, protocol)
 
-        # Run zero-day detection (optional, can be enabled/disabled via flag)
-        try:
-            zero_day_df = self.detect_zero_day(df, protocol)
+        # Check if this is a compressed file (testing scenario)
+        is_compressed = log_file_path.name.endswith('.gz')
+        total_rows = len(df)
+
+        # For compressed files with large datasets, use chunking (testing only)
+        CHUNK_SIZE = 50000  # Process 50K rows at a time
+
+        if is_compressed and total_rows > CHUNK_SIZE:
+            logger.info(f"📦 Compressed file with {total_rows:,} rows. Processing in chunks of {CHUNK_SIZE:,}...")
+
+            all_anomalies = []
+            all_zero_day = []
+
+            for i in range(0, total_rows, CHUNK_SIZE):
+                chunk = df.iloc[i:i+CHUNK_SIZE].copy()  # Copy to avoid SettingWithCopyWarning
+                chunk_num = (i // CHUNK_SIZE) + 1
+                total_chunks = (total_rows + CHUNK_SIZE - 1) // CHUNK_SIZE
+
+                logger.info(f"⚙️  Processing chunk {chunk_num}/{total_chunks} ({len(chunk):,} rows)...")
+
+                # Detect anomalies in chunk
+                anomalies_chunk = self.detect_anomalies(chunk, protocol)
+                if not anomalies_chunk.empty:
+                    all_anomalies.append(anomalies_chunk)
+                    logger.info(f"   └─ Found {len(anomalies_chunk)} anomalies in chunk {chunk_num}")
+
+                # Zero-day detection on chunk
+                try:
+                    zero_day_chunk = self.detect_zero_day(chunk, protocol)
+                    if not zero_day_chunk.empty:
+                        all_zero_day.append(zero_day_chunk)
+                        logger.warning(f"   └─ 🚨 {len(zero_day_chunk)} zero-day threats in chunk {chunk_num}")
+                except Exception as e:
+                    logger.error(f"Zero-day detection error in chunk {chunk_num}: {e}")
+
+            # Combine all chunks
+            anomalies_df = pd.concat(all_anomalies, ignore_index=True) if all_anomalies else pd.DataFrame()
+            zero_day_df = pd.concat(all_zero_day, ignore_index=True) if all_zero_day else pd.DataFrame()
+
+            # Summary
+            if not anomalies_df.empty:
+                logger.info(f"🚨 Found {len(anomalies_df)} total anomalies in {protocol} (saved to PostgreSQL)")
             if not zero_day_df.empty:
-                logger.warning(f"🚨🚨🚨 ZERO DAY ALERT: {len(zero_day_df)} potential zero-day threats detected in {protocol}!")
-        except Exception as e:
-            logger.error(f"Zero-day detection error: {e}")
+                logger.warning(f"🚨🚨🚨 ZERO DAY ALERT: {len(zero_day_df)} total zero-day threats in {protocol}!")
+            if anomalies_df.empty:
+                logger.info(f"✅ No anomalies detected in {protocol} ({total_rows:,} lines processed)")
 
-        # Save anomalies if found
-        if not anomalies_df.empty:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_file = f"anomalies_{protocol}_{timestamp}.csv"
-            out_path = Path(self.out_dir or ".") / f"anomalies_{protocol}_{timestamp}.csv"
-            anomalies_df.to_csv(out_path, index=False)
-            logger.warning(f"🚨 Found {len(anomalies_df)} anomalies in {protocol}, saved to: {out_path}")
         else:
-            logger.info(f"✅ No anomalies detected in {protocol} ({len(df)} new lines)")
+            # Normal processing for .log files or small .gz files (client workflow - unchanged)
+            # Detect anomalies
+            anomalies_df = self.detect_anomalies(df, protocol)
+
+            # Run zero-day detection (optional, can be enabled/disabled via flag)
+            try:
+                zero_day_df = self.detect_zero_day(df, protocol)
+                if not zero_day_df.empty:
+                    logger.warning(f"🚨🚨🚨 ZERO DAY ALERT: {len(zero_day_df)} potential zero-day threats detected in {protocol}!")
+            except Exception as e:
+                logger.error(f"Zero-day detection error: {e}")
+
+            # CSV OUTPUT DISABLED - PostgreSQL only
+            if not anomalies_df.empty:
+                # timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                # output_file = f"anomalies_{protocol}_{timestamp}.csv"
+                # out_path = Path(self.out_dir or ".") / f"anomalies_{protocol}_{timestamp}.csv"
+                # anomalies_df.to_csv(out_path, index=False)
+                logger.info(f"🚨 Found {len(anomalies_df)} anomalies in {protocol} (saved to PostgreSQL)")
+            else:
+                logger.info(f"✅ No anomalies detected in {protocol} ({len(df)} new lines)")
     
     def scan_current_directory(self):
         """
         Scan the current directory for new log files.
+        Supports both plain .log files and compressed .log.gz files.
         """
         logger.info("🔍 Scanning current directory for new log files...")
-        
-        # Find all .log files in current directory
+
+        # Find all .log files (plain) and .log.gz files (compressed) in current directory
         log_files = list(self.current_dir.glob('*.log'))
-        
-        if not log_files:
-            logger.info("📁 No .log files found in current directory")
+        gz_files = list(self.current_dir.glob('*.log.gz'))
+
+        # Combine both lists
+        all_files = log_files + gz_files
+
+        if not all_files:
+            logger.info("📁 No .log or .log.gz files found in current directory")
             return
-        
-        logger.info(f"📁 Found {len(log_files)} log files")
-        
-        for log_file in log_files:
+
+        logger.info(f"📁 Found {len(log_files)} plain .log files and {len(gz_files)} compressed .gz files")
+
+        for log_file in all_files:
             self.process_log_file(log_file)
     
     def run_continuous_monitoring(self, scan_interval: int = 30):
@@ -2117,20 +3126,24 @@ class LiveAnomalyDetector:
 
 class LiveDriftMonitor:
     """
-    Loggt (downsampled) Scores & Labels pro Protokoll; prüft Drift
-    und kann einen Retrain-Callback auslösen.
-    DB: models_dir/metrics.sqlite
+    Logs (downsampled) scores & labels per protocol; checks drift
+    and can trigger retrain callback.
+    DB: PostgreSQL (drift_metrics and drift_control tables)
     """
     def __init__(self, db_path: str, params: dict | None = None):
-        self.db = sqlite3.connect(db_path, check_same_thread=False)
-        self.cur = self.db.cursor()
-        self.cur.execute("""CREATE TABLE IF NOT EXISTS metrics(
-            ts REAL, protocol TEXT, score_if REAL, score_svm REAL, is_anomaly INTEGER
-        )""")
-        self.cur.execute("""CREATE TABLE IF NOT EXISTS control(
-            k TEXT PRIMARY KEY, v REAL
-        )""")
-        self.db.commit()
+        # PostgreSQL connection (db_path kept for backward compatibility but not used)
+        self.use_postgres = DB_AVAILABLE
+        if self.use_postgres:
+            try:
+                self.pg_db = get_db()
+                logger.info("✅ LiveDriftMonitor using PostgreSQL")
+            except Exception as e:
+                logger.error(f"❌ PostgreSQL connection failed for drift monitoring: {e}")
+                raise RuntimeError("PostgreSQL connection required for LiveDriftMonitor") from e
+        else:
+            logger.error("❌ PostgreSQL database module not available")
+            raise RuntimeError("PostgreSQL connection required for LiveDriftMonitor")
+
         self.max_rows_per_batch = int((params or {}).get("drift_max_rows_per_batch", 5000))
         p = params or {}
         r = p.get("retrain", {})
@@ -2176,50 +3189,85 @@ class LiveDriftMonitor:
         return d, p
     
     def log_batch(self, protocol, scores_if, scores_svm, anomalies_mask, ts_series=None):
-        
-        now = utc_iso()
+        now_ts = time.time()  # Unix timestamp for consistent storage
         n = len(scores_if)
         if n == 0:
             return
+
         # Downsample
         if n > self.max_rows_per_batch:
             idx = np.random.choice(n, size=self.max_rows_per_batch, replace=False)
         else:
             idx = np.arange(n)
 
-        rows = [(now, protocol,
-                 float(scores_if[i]), float(scores_svm[i]), int(bool(anomalies_mask[i])))
+        rows = [(now_ts, protocol,
+                 float(scores_if[i]), float(scores_svm[i]), bool(anomalies_mask[i]))
                 for i in idx]
 
-        cur = self.db.cursor()
-        cur.executemany(
-            "INSERT INTO metrics(ts,protocol,score_if,score_svm,is_anomaly) VALUES (?,?,?,?,?)",
-            rows
-        )
-        self.db.commit()
+        # POSTGRESQL: Log drift metrics
+        try:
+            with self.pg_db.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "INSERT INTO drift_metrics(ts, protocol, score_if, score_svm, is_anomaly) VALUES (%s, %s, %s, %s, %s)",
+                        rows
+                    )
+                conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to log drift metrics to PostgreSQL: {e}")
 
     def _get_control(self, key: str) -> float | None:
-        self.cur.execute("SELECT v FROM control WHERE k=?", (key,))
-        row = self.cur.fetchone()
-        return None if row is None else float(row[0])
+        """POSTGRESQL: Get drift control parameter"""
+        try:
+            with self.pg_db.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT value FROM drift_control WHERE key=%s", (key,))
+                    row = cur.fetchone()
+                    return None if row is None else float(row[0])
+        except Exception:
+            return None
 
     def _set_control(self, key: str, val: float):
-        self.cur.execute("INSERT INTO control(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, float(val)))
-        self.db.commit()
+        """POSTGRESQL: Set drift control parameter"""
+        try:
+            with self.pg_db.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO drift_control(key, value) VALUES(%s, %s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=CURRENT_TIMESTAMP",
+                        (key, float(val))
+                    )
+                conn.commit()
+        except Exception as e:
+            logger.error(f"❌ Failed to set drift control: {e}")
 
     def _stats_window(self, protocol: str, since_s: float) -> tuple[int, int]:
-        self.cur.execute("SELECT COUNT(*), COALESCE(SUM(is_anom),0) FROM metrics WHERE protocol=? AND ts>=?",
-                         (protocol, since_s))
-        c, a = self.cur.fetchone()
-        return int(c or 0), int(a or 0)
+        """POSTGRESQL: Get drift statistics for a time window"""
+        try:
+            with self.pg_db.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_anomaly THEN 1 ELSE 0 END), 0) FROM drift_metrics WHERE protocol=%s AND ts>=%s",
+                        (protocol, since_s)
+                    )
+                    c, a = cur.fetchone()
+                    return int(c or 0), int(a or 0)
+        except Exception:
+            return 0, 0
 
     def _fetch_scores(self, protocol: str, start_s: float, end_s: float, limit: int = 20000) -> np.ndarray:
-        self.cur.execute("""SELECT score_if FROM metrics
-                            WHERE protocol=? AND ts BETWEEN ? AND ?
-                            LIMIT ?""", (protocol, start_s, end_s, int(limit)))
-        rows = self.cur.fetchall()
-        if not rows: return np.array([], float)
-        return np.asarray([float(r[0]) for r in rows], float)
+        """POSTGRESQL: Fetch drift scores for statistical analysis"""
+        try:
+            with self.pg_db.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT score_if FROM drift_metrics WHERE protocol=%s AND ts BETWEEN %s AND %s LIMIT %s",
+                        (protocol, start_s, end_s, int(limit))
+                    )
+                    rows = cur.fetchall()
+                    if not rows: return np.array([], float)
+                    return np.asarray([float(r[0]) for r in rows], float)
+        except Exception:
+            return np.array([], float)
 
     def maybe_trigger_retrain(self, protocol: str, retrain_callback) -> bool:
         """Prüft Heuristiken und ruft callback(window_days) auf, wenn Drift."""

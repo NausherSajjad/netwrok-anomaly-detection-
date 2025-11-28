@@ -440,7 +440,9 @@ class AnomalyDetector:
                 if_score=anomaly.get('if_score') or anomaly.get('score'),
                 slips_score=anomaly.get('slips_score'),
                 explanation=anomaly.get('explanation') or anomaly.get('reason'),
-                raw_log_data=anomaly
+                raw_log_data=anomaly,
+                source_file=anomaly.get('file'),
+                line_number=anomaly.get('line')
             )
         except Exception as e:
             logger.error(f"❌ Failed to save anomaly to database: {e}")
@@ -581,6 +583,7 @@ class AnomalyDetector:
     def _process_single_file(self, file_path: str, protocol: str) -> Dict[str, Any]:
         """
         Process a single file for anomaly detection (handles .gz files)
+        FIXED: Deduplicates anomalies - same record flagged by multiple methods counted only once
         """
         try:
             import gzip
@@ -602,20 +605,84 @@ class AnomalyDetector:
             if X is None:
                 return {'anomalies': [], 'total_processed': len(lines)}
 
+            # ============================================================
+            # DEDUPLICATION FIX: Track anomalies by line number
+            # ============================================================
+            anomaly_map = {}  # Key: line number, Value: merged anomaly record
+
             # Apply ML detection
-            anomalies = self._apply_ml_detection(protocol, X, df, [file_path])
+            ml_anomalies = self._apply_ml_detection(protocol, X, df, [file_path])
+            for anomaly in ml_anomalies:
+                line_num = anomaly.get('line', 0)
+                if line_num not in anomaly_map:
+                    # First detection for this line
+                    anomaly_map[line_num] = anomaly
+                else:
+                    # Already detected - merge information
+                    existing = anomaly_map[line_num]
+                    # Combine detection methods
+                    existing_method = existing.get('detection_method', '')
+                    new_method = anomaly.get('model', 'ml')
+                    existing['detection_method'] = f"{existing_method}+{new_method}"
+
+                    # Add scores if available
+                    if 'score' in anomaly:
+                        if anomaly.get('model') == 'isolation_forest':
+                            existing['if_score'] = anomaly['score']
+                        elif anomaly.get('model') == 'slips_ocsvm':
+                            existing['slips_score'] = anomaly['score']
+
+                    # Upgrade severity if higher
+                    if self._compare_severity(anomaly.get('severity', 'medium'), existing.get('severity', 'medium')) > 0:
+                        existing['severity'] = anomaly['severity']
 
             # Apply rule-based detection
             rule_anomalies = self._apply_rule_based_detection(protocol, df, [file_path])
-            anomalies.extend(rule_anomalies)
+            for anomaly in rule_anomalies:
+                line_num = anomaly.get('line', 0)
+                if line_num not in anomaly_map:
+                    # First detection for this line
+                    anomaly_map[line_num] = anomaly
+                else:
+                    # Already detected by ML - add rule-based info
+                    existing = anomaly_map[line_num]
+                    # Combine detection methods
+                    existing_method = existing.get('detection_method', '')
+                    existing['detection_method'] = f"{existing_method}+rule_based"
+
+                    # Add rule reasons if not already present
+                    if 'reasons' in anomaly and 'rule_reasons' not in existing:
+                        existing['rule_reasons'] = anomaly.get('reasons', [])
+
+                    # Upgrade severity if higher
+                    if self._compare_severity(anomaly.get('severity', 'medium'), existing.get('severity', 'medium')) > 0:
+                        existing['severity'] = anomaly['severity']
+
+                    # Update explanation to show multiple detection methods
+                    existing['explanation'] = f"Multiple detection methods: {existing['detection_method']}"
+
+            # Convert map to list (deduplicated)
+            deduplicated_anomalies = list(anomaly_map.values())
 
             return {
-                'anomalies': anomalies,
+                'anomalies': deduplicated_anomalies,
                 'total_processed': len(lines)
             }
         except Exception as e:
             logger.error(f"❌ Error processing file {file_path}: {e}")
             return {'anomalies': [], 'total_processed': 0}
+
+    def _compare_severity(self, sev1: str, sev2: str) -> int:
+        """Compare two severity levels. Returns: 1 if sev1 > sev2, -1 if sev1 < sev2, 0 if equal"""
+        severity_levels = {'low': 1, 'medium': 2, 'high': 3, 'critical': 4}
+        level1 = severity_levels.get(sev1.lower(), 2)
+        level2 = severity_levels.get(sev2.lower(), 2)
+        if level1 > level2:
+            return 1
+        elif level1 < level2:
+            return -1
+        else:
+            return 0
     
     def _discover_new_content(self, current_folder: Path) -> Dict[str, Dict]:
         """Discover new content in log files using line-level tracking"""

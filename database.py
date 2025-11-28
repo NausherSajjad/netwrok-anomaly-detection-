@@ -428,6 +428,47 @@ class Database:
                       source_file: str = None, line_number: int = None) -> Optional[int]:
         """Insert anomaly detection result"""
         try:
+            # ✅ FIX: Convert NaN/invalid values to None for INET and INTEGER columns
+            import math
+
+            # Handle source_ip - convert NaN, "-", empty string to None
+            if source_ip is not None:
+                if isinstance(source_ip, float) and math.isnan(source_ip):
+                    source_ip = None
+                elif isinstance(source_ip, str) and (source_ip in ['-', '', 'nan', 'NaN'] or source_ip.lower() == 'nan'):
+                    source_ip = None
+
+            # Handle dest_ip - convert NaN, "-", empty string to None
+            if dest_ip is not None:
+                if isinstance(dest_ip, float) and math.isnan(dest_ip):
+                    dest_ip = None
+                elif isinstance(dest_ip, str) and (dest_ip in ['-', '', 'nan', 'NaN'] or dest_ip.lower() == 'nan'):
+                    dest_ip = None
+
+            # Handle source_port - convert "-", "0", invalid to None
+            if source_port is not None:
+                if isinstance(source_port, str) and source_port in ['-', '']:
+                    source_port = None
+                elif isinstance(source_port, str):
+                    try:
+                        source_port = int(source_port)
+                        if source_port == 0:
+                            source_port = None
+                    except ValueError:
+                        source_port = None
+
+            # Handle dest_port - convert "-", "0", invalid to None
+            if dest_port is not None:
+                if isinstance(dest_port, str) and dest_port in ['-', '']:
+                    dest_port = None
+                elif isinstance(dest_port, str):
+                    try:
+                        dest_port = int(dest_port)
+                        if dest_port == 0:
+                            dest_port = None
+                    except ValueError:
+                        dest_port = None
+
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("""
@@ -459,6 +500,34 @@ class Database:
                                    details: Dict = None) -> Optional[int]:
         """Insert heuristic detection result"""
         try:
+            # Ensure severity is never None (database constraint)
+            if severity is None:
+                severity = 'medium'
+
+            # Convert Unix timestamp to datetime if needed
+            if isinstance(timestamp, (int, float, str)):
+                try:
+                    timestamp = datetime.fromtimestamp(float(timestamp))
+                except (ValueError, TypeError):
+                    timestamp = datetime.now()
+
+            # ✅ FIX: Convert NaN/invalid values to None for INET columns
+            import math
+
+            # Handle source_ip - convert NaN, "-", empty string to None
+            if source_ip is not None:
+                if isinstance(source_ip, float) and math.isnan(source_ip):
+                    source_ip = None
+                elif isinstance(source_ip, str) and (source_ip.lower() in ['nan', '-', ''] or source_ip == 'nan'):
+                    source_ip = None
+
+            # Handle dest_ip - convert NaN, "-", empty string to None
+            if dest_ip is not None:
+                if isinstance(dest_ip, float) and math.isnan(dest_ip):
+                    dest_ip = None
+                elif isinstance(dest_ip, str) and (dest_ip.lower() in ['nan', '-', ''] or dest_ip == 'nan'):
+                    dest_ip = None
+
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("""

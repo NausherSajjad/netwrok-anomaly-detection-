@@ -938,3 +938,36 @@ COMMENT ON TABLE trained_models IS 'Machine learning models for anomaly detectio
 -- - All DO blocks and exception handling removed
 -- - All separate ALTER TABLE sections removed
 -- ================================================================================
+
+-- ================================================================================
+-- DRIFT MONITORING TABLES (Added for PostgreSQL migration)
+-- ================================================================================
+
+-- Table: drift_metrics
+-- Purpose: Stores individual anomaly scores for drift monitoring and retraining triggers
+-- Used by: LiveDriftMonitor class for continual learning and automatic retraining
+CREATE TABLE IF NOT EXISTS drift_metrics (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    ts DOUBLE PRECISION NOT NULL,  -- Unix timestamp
+    protocol CHARACTER VARYING(50) NOT NULL,
+    score_if DOUBLE PRECISION,  -- Isolation Forest anomaly score
+    score_svm DOUBLE PRECISION,  -- SLIPS One-Class SVM anomaly score
+    is_anomaly BOOLEAN NOT NULL,  -- Whether classified as anomaly
+    created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Indexes for drift monitoring queries
+CREATE INDEX IF NOT EXISTS idx_drift_metrics_protocol_ts ON drift_metrics(protocol, ts);
+CREATE INDEX IF NOT EXISTS idx_drift_metrics_protocol_ts_anomaly ON drift_metrics(protocol, ts, is_anomaly);
+
+-- Table: drift_control
+-- Purpose: Stores drift monitoring control parameters (last retrain time, thresholds, etc.)
+CREATE TABLE IF NOT EXISTS drift_control (
+    key CHARACTER VARYING(100) PRIMARY KEY,
+    value DOUBLE PRECISION NOT NULL,
+    updated_at TIMESTAMP WITHOUT TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+COMMENT ON TABLE drift_metrics IS 'Individual anomaly scores for drift monitoring and automatic retraining';
+COMMENT ON TABLE drift_control IS 'Drift monitoring control parameters and state';
+

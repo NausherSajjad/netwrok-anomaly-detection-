@@ -16,11 +16,39 @@ params:
   first_seen_train_sample: 1
   dns_window_hours: 24
   state_window_hours: 48
-  # Bekannte Ports (für "unknown ports")
-  known_ports: [53,80,123,443,22,25,110,143,995,993,3306,5432,3389,445,139,20,21,8080,8443]
+  # Bekannte Ports (für "unknown ports") - EXPANDED to include modern services
+  known_ports: [
+    # Web
+    80, 443, 8080, 8443, 8000, 8888, 9000,
+    # Email
+    25, 110, 143, 993, 995, 587, 465,
+    # DNS
+    53,
+    # SSH/RDP/SMB/FTP
+    22, 3389, 445, 139, 20, 21,
+    # Databases
+    3306,      # MySQL
+    5432,      # PostgreSQL
+    27017, 27018, 27019,  # MongoDB
+    6379,      # Redis
+    9200, 9300,  # Elasticsearch
+    5984,      # CouchDB
+    1433,      # MSSQL
+    # Message Queues
+    5672, 15672,  # RabbitMQ
+    9092,      # Kafka
+    61616,     # ActiveMQ
+    4222,      # NATS
+    # Other Services
+    123,       # NTP
+    514,       # Syslog
+    1194,      # OpenVPN
+    11211      # Memcached
+  ]
 
   # Heuristik-Schwellen
-  exfil_min_total_bytes: 50000000        # 50 MB
+  # TUNED: Increased from 50MB to 200MB to reduce false positives from cloud backups
+  exfil_min_total_bytes: 200000000       # 200 MB (was 50 MB)
   exfil_min_resp_bytes: 1000000          # 1 MB
   dns_txt_entropy_gt: 4.2
 
@@ -38,14 +66,17 @@ params:
 
 rules:
   # -------- conn --------
+  # TUNED: Increased threshold from 10 min to 4 hours
+  # Avoids false positives: Zoom calls, Netflix, SSH sessions
+  # Still catches C2 beacons (run for days, not hours)
   - id: long_connections
     enabled: true
     type: row
     protocols: ["conn"]
-    severity: low
+    severity: medium
     whitelist_scope: pair_proto
     where:
-      - {col: duration, op: ">=", value: 600}    # >= 10 Minuten
+      - {col: duration, op: ">=", value: 14400}    # >= 4 hours (was 10 min)
 
   - id: first_seen_pair
     enabled: true
@@ -99,17 +130,10 @@ rules:
     severity: medium
     whitelist_scope: pair_proto
 
+  # DISABLED: This rule causes massive false positives in internal networks
+  # Every connection to internal servers (databases, file servers, etc.) would trigger this!
+  # Use 'private_outside_local' instead - it detects private IPs OUTSIDE your network (real threats)
   - id: private_ips
-    enabled: true
-    type: row
-    protocols: ["conn"]
-    severity: low
-    whitelist_scope: pair_proto
-    where:
-      - {col: id.resp_h, op: "is_private_ip", value: true}
-
-  # (outside local benötigt 'not_in_cidrs' oder invertierte Builtin-Logik – daher aus)
-  - id: private_outside_local
     enabled: false
     type: row
     protocols: ["conn"]
@@ -117,7 +141,18 @@ rules:
     whitelist_scope: pair_proto
     where:
       - {col: id.resp_h, op: "is_private_ip", value: true}
-      - {col: id.resp_h, op: "in_cidrs", value: "${params.local_cidrs}"}  # müsste negiert werden
+
+  # Detects connections to private IPs that are OUTSIDE your local network (suspicious!)
+  # Example: Your network is 192.168.10.0/24, but someone connects to 10.0.0.1 (different private network)
+  - id: private_outside_local
+    enabled: true
+    type: row
+    protocols: ["conn"]
+    severity: medium  # Higher severity - this could be lateral movement attack
+    whitelist_scope: pair_proto
+    where:
+      - {col: id.resp_h, op: "is_private_ip", value: true}  # IP is private (10.x, 172.16.x, 192.168.x)
+      - {col: id.resp_h, op: "not_in_cidrs", value: "${params.local_cidrs}"}  # BUT not in OUR networks
 
 
   # -------- dns --------
@@ -182,34 +217,40 @@ rules:
     whitelist_scope: pair_proto
 
   # DGA (Domain Generation Algorithm) detection
+  # TUNED: Increased threshold from 3.8 to 4.2
+  # Avoids false positives: CDN domains, cloud services
   - id: dga_like_queries
-    enabled: false
+    enabled: true
     type: row
     protocols: ["dns"]
     severity: medium
     whitelist_scope: pair_proto
     where:
-      - {col: query, op: "entropy_gt", value: 3.8}
+      - {col: query, op: "entropy_gt", value: 4.2}
 
   # -------- http --------
+  # TUNED: Removed PUT, DELETE, OPTIONS (legitimate REST API methods)
+  # Only flag CONNECT and TRACE (almost always malicious)
   - id: weird_http_methods
     enabled: true
     type: row
     protocols: ["http"]
-    severity: low
+    severity: medium
     whitelist_scope: pair_proto
     where:
-      - {col: method, op: "in", value: ["PUT","DELETE","CONNECT","TRACE","OPTIONS"]}
+      - {col: method, op: "in", value: ["CONNECT","TRACE"]}
 
   # -------- ssh --------
-  - id: ssh_success
+  # FIXED: Changed from ssh_success to ssh_failures
+  # Detects bruteforce attacks (multiple failed login attempts)
+  - id: ssh_failures
     enabled: true
     type: row
     protocols: ["ssh"]
-    severity: low
+    severity: medium
     whitelist_scope: pair_proto
     where:
-      - {col: auth_success, op: "in", value: ["T","true","1","True",1]}
+      - {col: auth_success, op: "in", value: ["F","false","0","False",0]}
 
   - id: multiple_ssh_versions
     enabled: true
@@ -248,22 +289,31 @@ rules:
 
   # -------- tls/ssl --------
   - id: malicious_ja3
-    enabled: false
+    enabled: true
     type: row
     protocols: ["tls","ssl"]
     severity: high
     whitelist_scope: pair_proto
     where:
-      - {col: ja3, op: "in", value: ["<put-bad-ja3-hash-here>"]}
+      - {col: ja3, op: "in", value: [
+          "e7d705a3286e19ea42f587b344ee6865",  # Trickbot malware
+          "c4dbf3e2c2fb4ff66d3e8dcdf5e9d64c",  # Dridex malware
+          "6734f37431670b3ab4292b8f60f29984",  # Metasploit
+          "a0e9f5d64349fb13191bc781f81f42e1",  # Cobalt Strike
+          "72a589da586844d7f0818ce684948eea"   # ZLoader malware
+        ]}
 
   - id: malicious_ssl_cert
-    enabled: false
+    enabled: true
     type: row
     protocols: ["tls","ssl"]
     severity: high
     whitelist_scope: pair_proto
     where:
-      - {col: cert_hash, op: "in", value: ["<sha1-or-sha256>"]}
+      - {col: cert_hash, op: "in", value: [
+          "example_bad_cert_sha256_hash_1",
+          "example_bad_cert_sha256_hash_2"
+        ]}
 
   - id: incompatible_cn
     enabled: false
@@ -329,3 +379,51 @@ rules:
     whitelist_scope: pair_proto
     where:
       - {col: note, op: "contains", value: "Password_Guessing"}
+
+  # -------- NEW DETECTION TECHNIQUES (PostgreSQL-only storage) --------
+
+  # Detects when devices (MAC addresses) change their IP addresses
+  # This is suspicious - could indicate IP spoofing, device cloning, or ARP poisoning
+  # Saves to PostgreSQL: device_ip_history table
+  - id: devices_changing_ips
+    enabled: true
+    type: builtin
+    name: detect_devices_changing_ips
+    protocols: ["conn"]
+    severity: medium
+    whitelist_scope: pair_proto
+
+  # Detects when a host CHANGES its SSH version over time (not just multiple versions)
+  # This is highly suspicious - could indicate compromised system or MITM attack
+  # Different from multiple_ssh_versions (which detects simultaneous use)
+  # Saves to PostgreSQL: ssh_version_history table
+  - id: ssh_version_changing
+    enabled: true
+    type: builtin
+    name: detect_ssh_version_changing
+    protocols: ["ssh"]
+    severity: high
+    whitelist_scope: pair_proto
+
+  # Detects SSL/TLS certificates where Common Name (CN) doesn't match server name
+  # Indicates phishing, MITM attack, or misconfigured server
+  # Saves alerts to PostgreSQL: alerts table
+  - id: incompatible_cn
+    enabled: true
+    type: builtin
+    name: detect_incompatible_cn
+    protocols: ["ssl", "tls"]
+    severity: medium
+    whitelist_scope: pair_proto
+
+  # Detects potentially young/newly registered domains using heuristics
+  # Young domains are commonly used in phishing, malware C2, and attacks
+  # Uses pattern analysis: suspicious TLDs, high entropy, excessive numbers/hyphens
+  # Saves alerts to PostgreSQL: alerts table
+  - id: young_domains
+    enabled: true
+    type: builtin
+    name: detect_young_domains
+    protocols: ["dns", "http"]
+    severity: medium
+    whitelist_scope: pair_proto

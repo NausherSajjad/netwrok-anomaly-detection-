@@ -1785,19 +1785,49 @@ class ZeekDataProcessor:
         # Extract configured fields for this protocol
         if fields_to_use is not None:
             # ✅ Protocol is configured - use specified fields
-            logger.info(f"[{protocol}] ✅ Using CONFIGURED fields from comprehensive_thresholds.json: {fields_to_use}")
+            logger.debug(f"[{protocol}] Using configured fields: {fields_to_use}")
 
             # Set numeric fields for feature extraction (used later in processing)
             feature_cfg = config.get('feature_extraction', {})
             numeric_fields = feature_cfg.get('numeric_columns', [])
         else:
-            # ❌ Protocol NOT configured - SKIP (no fallback to ALL columns!)
-            logger.warning(f"[{protocol}] ⚠️ Protocol NOT CONFIGURED in comprehensive_thresholds.json['protocol_feature_fields'] - SKIPPING training")
-            logger.info(f"[{protocol}] 💡 To train this protocol, add '{protocol}': [...fields...] to comprehensive_thresholds.json['protocol_feature_fields']")
-            return np.array([]), []
+            # 🔍 Protocol NOT configured - SMART FALLBACK
+            logger.info(f"[{protocol}] Not configured - using smart fallback")
+
+            # Get available fields in this DataFrame
+            available_fields = set(df.columns)
+
+            # Define safe numerical/useful fields to try (in priority order)
+            # These are common fields that exist across many Zeek protocols
+            safe_candidates = [
+                'ts',              # Timestamp (universal)
+                'id.resp_p',       # Destination port (numerical)
+                'id.orig_p',       # Source port (numerical)
+                'duration',        # Connection duration (numerical)
+                'orig_bytes',      # Bytes from originator (numerical)
+                'resp_bytes',      # Bytes from responder (numerical)
+                'orig_ip_bytes',   # IP bytes from originator (numerical)
+                'resp_ip_bytes'    # IP bytes from responder (numerical)
+            ]
+
+            # Take ONLY the safe fields that ACTUALLY exist in this protocol
+            fields_to_use = [f for f in safe_candidates if f in available_fields]
+
+            # Quality check: need at least 2 features for meaningful ML
+            if len(fields_to_use) < 2:
+                logger.error(f"[{protocol}] ❌ SMART FALLBACK FAILED - only found {len(fields_to_use)} usable field(s): {fields_to_use}")
+                logger.info(f"[{protocol}] 💡 Need at least 2 numerical fields for ML. Skipping training.")
+                logger.info(f"[{protocol}] 💡 To train this protocol properly, add '{protocol}': [...fields...] to comprehensive_thresholds.json['protocol_feature_fields']")
+                return np.array([]), []
+
+            logger.debug(f"[{protocol}] Fallback using: {fields_to_use}")
+
+            # Set numeric fields for feature extraction
+            feature_cfg = config.get('feature_extraction', {})
+            numeric_fields = feature_cfg.get('numeric_columns', [])
 
         # Sanity check: print/log the fields being used
-        logger.info(f"[{protocol}] Final fields for ML ({len(fields_to_use)} features): {fields_to_use}")
+        logger.info(f"[{protocol}] Training with {len(fields_to_use)} field(s): {fields_to_use}")
 
         # Limit the number of features to avoid explosion
         if len(fields_to_use) > max_columns:
@@ -1884,9 +1914,78 @@ class ZeekDataProcessor:
                         features.append(pd.Series([0]*len(df)))
                         feature_names.append(f'{protocol}_error_{field}')
             else:
-                # Field missing: fill with zeros
-                features.append(pd.Series([0]*len(df)))
-                feature_names.append(f'{protocol}_missing_{field}')
+                # ❌ Field missing from DataFrame - SKIP it (don't fill with zeros)
+                # This prevents training on noise and ensures model quality
+                logger.debug(f"[{protocol}] Field '{field}' not found - skipping")
+
+        # ✅ QUALITY CHECK: Ensure we have enough features after skipping missing fields
+        # Need minimum 2 features for meaningful ML (can't train on 0 or 1 feature)
+        if len(features) < 2:
+            logger.info(f"[{protocol}] Only {len(features)} feature(s) found, trying fallback")
+
+            # Define SAFE numerical fields (NO random strings like 'cookie' that destroy models)
+            # These 8 fields are:
+            # - All numerical (no random text)
+            # - Common across many Zeek protocols
+            # - Meaningful for anomaly detection
+            SAFE_NUMERICAL_FIELDS = [
+                'ts',              # Timestamp (universal)
+                'id.resp_p',       # Destination port (numerical)
+                'id.orig_p',       # Source port (numerical)
+                'duration',        # Connection duration in seconds (numerical)
+                'orig_bytes',      # Bytes from originator (numerical)
+                'resp_bytes',      # Bytes from responder (numerical)
+                'orig_ip_bytes',   # IP bytes from originator (numerical)
+                'resp_ip_bytes'    # IP bytes from responder (numerical)
+            ]
+
+            # Check which safe fields ACTUALLY exist in this protocol's DataFrame
+            available_safe_fields = [f for f in SAFE_NUMERICAL_FIELDS if f in df.columns]
+
+            # Final quality check: Need at least 2 safe fields
+            if len(available_safe_fields) < 2:
+                logger.error(f"[{protocol}] ❌ SMART FALLBACK FAILED - only {len(available_safe_fields)} safe field(s) found: {available_safe_fields}")
+                logger.info(f"[{protocol}] 💡 Need minimum 2 features for ML. Skipping training for this protocol.")
+                logger.info(f"[{protocol}] 💡 To fix: Add correct field names to comprehensive_thresholds.json['protocol_feature_fields']['{protocol}']")
+                return np.array([]), []
+
+            logger.info(f"[{protocol}] Using {len(available_safe_fields)} safe field(s): {available_safe_fields}")
+
+            # Re-extract features using ONLY the safe numerical fields that exist
+            features = []
+            feature_names = []
+
+            for field in available_safe_fields:
+                if field in df.columns:
+                    col = df[field]
+
+                    # All safe fields are numerical, but handle gracefully
+                    try:
+                        # Convert to numeric (handles various formats)
+                        values = pd.to_numeric(col, errors='coerce').fillna(0)
+
+                        # Handle large values if needed (same as configured fields)
+                        large_values_mask = values > LARGE_VALUE_THRESHOLD
+                        if large_values_mask.any():
+                            logger.debug(f"[{protocol}] Field '{field}' has large values, applying log scaling")
+                            processed_values = values.copy()
+                            processed_values[large_values_mask] = np.log2(values[large_values_mask] + 1)
+                            features.append(processed_values)
+                        else:
+                            features.append(values)
+
+                        feature_names.append(f'{protocol}_numeric_{field}')
+
+                    except Exception as e:
+                        logger.error(f"[{protocol}] Error processing safe field {field}: {e}")
+                        # Skip this field if there's an error (don't add zeros)
+                        continue
+
+            # Final check after fallback extraction
+            if len(features) < 2:
+                logger.error(f"[{protocol}] ❌ After fallback, still only {len(features)} feature(s) available")
+                logger.info(f"[{protocol}] 💡 Skipping training - insufficient features for ML")
+                return np.array([]), []
 
         # Combine all features into a matrix with memory safety
         if features:
@@ -1916,10 +2015,7 @@ class ZeekDataProcessor:
                     logger.warning(f"[{protocol}] Found {extreme_mask.sum()} extreme values in feature matrix, capping them")
                     feature_matrix[extreme_mask] = np.sign(feature_matrix[extreme_mask]) * 1e10
                 
-                logger.info(f"[{protocol}] Final feature matrix shape: {feature_matrix.shape}")
-                # Final log: feature order and count
-                logger.info(f"[{protocol}] Final feature order: {feature_names}")
-                logger.info(f"[{protocol}] Feature count: {len(feature_names)}")
+                logger.debug(f"[{protocol}] Feature matrix: {feature_matrix.shape}, features: {feature_names}")
                 # Check: feature count must match protocol_feature_fields
                 expected_count = len(fields_to_use)
                 if len(feature_names) != expected_count and ENABLE_LARGE_TRANSFER_FLAGS is False:
