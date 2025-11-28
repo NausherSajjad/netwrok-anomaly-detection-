@@ -342,58 +342,82 @@ class ReputationChecker:
             return None
 
     def _check_phishtank(self, domain: str) -> Optional[Dict]:
-        """Check domain against PhishTank (Free, Unlimited)"""
-        try:
-            # PhishTank API - checks if domain is used for phishing
-            # Note: PhishTank requires URL not domain, so we check common patterns
-            test_urls = [
-                f"http://{domain}",
-                f"https://{domain}",
-                f"http://www.{domain}",
-            ]
+        """
+        Check domain against PhishTank (Free, Unlimited)
 
-            is_malicious = False
-            detections = 0
+        ⚠️ NOTE: PhishTank API has issues:
+        - Often returns HTML instead of JSON (rate limiting/blocking)
+        - Requires specific User-Agent headers
+        - Better to use their data feed instead of real-time API
 
-            for test_url in test_urls:
-                # PhishTank API endpoint
-                api_url = "https://checkurl.phishtank.com/checkurl/"
+        Temporarily disabled to avoid errors. Use AlienVault OTX instead.
+        """
+        # ❌ DISABLED: PhishTank API unreliable (returns HTML errors)
+        # Keeping code for future reference but not using it
+        return None
 
-                # URL encode the test URL
-                import urllib.parse
-                encoded_url = urllib.parse.quote(test_url, safe='')
-
-                payload = {
-                    'url': encoded_url,
-                    'format': 'json'
-                }
-
-                response = requests.post(api_url, data=payload, timeout=10)
-
-                if response.status_code == 200:
-                    result = response.json()
-
-                    # Check if URL is in PhishTank database
-                    if result.get('results', {}).get('in_database', False):
-                        if result['results'].get('valid', False):
-                            is_malicious = True
-                            detections += 1
-
-                # Rate limiting - small delay between checks
-                time.sleep(0.5)
-
-            return {
-                "malicious": is_malicious,
-                "detections": detections,
-                "phishing_urls_found": detections
-            }
-
-        except requests.exceptions.RequestException as e:
-            logger.error(f"PhishTank API request failed: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"PhishTank check error: {e}")
-            return None
+        # ORIGINAL CODE (disabled):
+        # try:
+        #     # PhishTank API - checks if domain is used for phishing
+        #     # Note: PhishTank requires URL not domain, so we check common patterns
+        #     test_urls = [
+        #         f"http://{domain}",
+        #         f"https://{domain}",
+        #         f"http://www.{domain}",
+        #     ]
+        #
+        #     is_malicious = False
+        #     detections = 0
+        #
+        #     for test_url in test_urls:
+        #         # PhishTank API endpoint
+        #         api_url = "https://checkurl.phishtank.com/checkurl/"
+        #
+        #         # URL encode the test URL
+        #         import urllib.parse
+        #         encoded_url = urllib.parse.quote(test_url, safe='')
+        #
+        #         payload = {
+        #             'url': encoded_url,
+        #             'format': 'json'
+        #         }
+        #
+        #         headers = {
+        #             'User-Agent': 'phishtank/NDR-System'
+        #         }
+        #
+        #         response = requests.post(api_url, data=payload, headers=headers, timeout=10)
+        #
+        #         if response.status_code == 200:
+        #             # Check if response is actually JSON
+        #             try:
+        #                 result = response.json()
+        #             except ValueError:
+        #                 # Response is HTML, not JSON - API blocking/rate limiting
+        #                 logger.warning(f"PhishTank returned HTML instead of JSON (blocked/rate limited)")
+        #                 return None
+        #
+        #             # Check if URL is in PhishTank database
+        #             if result.get('results', {}).get('in_database', False):
+        #                 if result['results'].get('valid', False):
+        #                     is_malicious = True
+        #                     detections += 1
+        #
+        #         # Rate limiting - small delay between checks
+        #         time.sleep(0.5)
+        #
+        #     return {
+        #         "malicious": is_malicious,
+        #         "detections": detections,
+        #         "phishing_urls_found": detections
+        #     }
+        #
+        # except requests.exceptions.RequestException as e:
+        #     logger.error(f"PhishTank API request failed: {e}")
+        #     return None
+        # except Exception as e:
+        #     logger.error(f"PhishTank check error: {e}")
+        #     return None
 
     def _get_cached_reputation(self, domain: str) -> Optional[Tuple[bool, int, Dict]]:
         """Get cached reputation if still valid (< cache_ttl_days old)"""
