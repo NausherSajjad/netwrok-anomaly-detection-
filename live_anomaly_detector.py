@@ -3025,7 +3025,7 @@ class LiveAnomalyDetector:
             all_zero_day = []
 
             for i in range(0, total_rows, CHUNK_SIZE):
-                chunk = df.iloc[i:i+CHUNK_SIZE].copy()  # Copy to avoid SettingWithCopyWarning
+                chunk = df.iloc[i:i+CHUNK_SIZE].copy().reset_index(drop=True)  # Reset index for .iloc compatibility
                 chunk_num = (i // CHUNK_SIZE) + 1
                 total_chunks = (total_rows + CHUNK_SIZE - 1) // CHUNK_SIZE
 

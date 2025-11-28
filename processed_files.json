@@ -204,7 +204,17 @@
     "zeek_logs/current/syslog.14%3A00%3A00-15%3A00%3A00.log.gz": 1760281205.0,
     "zeek_logs/current/smb_files.15%3A00%3A00-16%3A00%3A00.log.gz": 1760284800.0,
     "zeek_logs/current/software.12%3A00%3A00-13%3A00%3A00.log.gz": 1760274000.0,
-    "zeek_logs/current/ssl.08%3A00%3A00-09%3A00%3A00.log.gz": 1760259601.0
+    "zeek_logs/current/ssl.08%3A00%3A00-09%3A00%3A00.log.gz": 1760259601.0,
+    "zeek_logs/current/known_services.13%3A00%3A00-14%3A00%3A00.log.gz": 1760277600.0,
+    "zeek_logs/current/files.18%3A00%3A00-19%3A00%3A00.log.gz": 1760295601.0,
+    "zeek_logs/current/ftp.06%3A00%3A00-07%3A00%3A00.log.gz": 1760252400.0,
+    "zeek_logs/current/tunnel.16%3A00%3A00-17%3A00%3A00.log.gz": 1760288400.0,
+    "zeek_logs/current/dpd.13%3A00%3A00-14%3A00%3A00.log.gz": 1760277600.0,
+    "zeek_logs/current/known_services.04%3A00%3A00-05%3A00%3A00.log.gz": 1760245200.0,
+    "zeek_logs/current/known_certs.18%3A00%3A00-19%3A00%3A00.log.gz": 1760295600.0,
+    "zeek_logs/current/websocket.07%3A00%3A00-08%3A00%3A00.log.gz": 1760256000.0,
+    "zeek_logs/current/dpd.04%3A00%3A00-05%3A00%3A00.log.gz": 1760245200.0,
+    "zeek_logs/current/ssl.22%3A00%3A00-23%3A00%3A00.log.gz": 1760310001.0
   },
   "last_check": null
 }
