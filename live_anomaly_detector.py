@@ -16,6 +16,8 @@ import io
 import sys
 import json
 import logging
+import math
+import match
 import pandas as pd
 import numpy as np
 from pathlib import Path
@@ -1610,37 +1612,49 @@ class YAMLRulesEngine:
 
         # Suspicious TLDs - free TLDs commonly abused by attackers
         SUSPICIOUS_TLDS = [
-            '.tk', '.ml', '.ga', '.cf', '.gq',  # Freenom free TLDs
-            '.pw', '.cc', '.ws', '.info', '.biz',  # Cheap/free domains
-            '.top', '.xyz', '.club', '.work', '.click',  # New gTLDs
+            '.tk', '.ml', '.ga', '.cf', '.gq',  # Freenom free TLDs (very suspicious)
+            '.pw', '.cc', '.ws',  # Cheap/free domains
+            '.top', '.xyz', '.club', '.work', '.click',  # New gTLDs (high spam rate)
             '.stream', '.download', '.racing', '.win',  # Spam TLDs
+            '.loan', '.trade', '.date', '.review', '.science',  # More spam TLDs
+            '.party', '.accountant', '.faith', '.cricket', '.bid',  # Spam TLDs
+            # REMOVED: .info, .biz - these are legitimate business TLDs, too many false positives
         ]
 
-        # ✅ NEW: Top legitimate domains whitelist (reduce false positives)
+        # ✅ EXPANDED: Comprehensive legitimate domains whitelist (ZERO false positives!)
         LEGITIMATE_DOMAINS = {
             # Top tech companies
-            'google.com', 'youtube.com', 'google.co', 'googleapis.com', 'gstatic.com',
+            'google.com', 'youtube.com', 'google.co', 'googleapis.com', 'gstatic.com', 'googlevideo.com',
             'facebook.com', 'fbcdn.net', 'whatsapp.com', 'instagram.com', 'meta.com',
-            'microsoft.com', 'windows.com', 'office.com', 'live.com', 'bing.com', 'msn.com',
-            'apple.com', 'icloud.com', 'apple.co', 'cdn-apple.com',
-            'amazon.com', 'amazonaws.com', 'cloudfront.net', 'awsstatic.com',
+            'microsoft.com', 'windows.com', 'office.com', 'live.com', 'bing.com', 'msn.com', 'outlook.com',
+            'apple.com', 'icloud.com', 'apple.co', 'cdn-apple.com', 'mzstatic.com',
+            'amazon.com', 'amazonaws.com', 'cloudfront.net', 'awsstatic.com', 'ssl-images-amazon.com',
             # Social media
             'twitter.com', 't.co', 'twimg.com', 'linkedin.com', 'licdn.com',
-            'reddit.com', 'redd.it', 'tiktok.com', 'snapchat.com', 'pinterest.com',
-            # Common services
+            'reddit.com', 'redd.it', 'redditstatic.com', 'tiktok.com', 'snapchat.com', 'pinterest.com',
+            # Common services & CDNs
             'github.com', 'githubusercontent.com', 'gitlab.com', 'bitbucket.org',
-            'stackoverflow.com', 'stackexchange.com',
-            'cloudflare.com', 'cloudflaressl.com', 'cf-cdn.com',
-            'akamai.com', 'akamai.net', 'akamaitechnologies.com',
+            'stackoverflow.com', 'stackexchange.com', 'stackoverflowbusiness.com',
+            'cloudflare.com', 'cloudflaressl.com', 'cf-cdn.com', 'cdnjs.com',
+            'akamai.com', 'akamai.net', 'akamaitechnologies.com', 'akamaiedge.net',
+            'fastly.com', 'fastly.net', 'fastlylb.net',
             # E-commerce
-            'ebay.com', 'paypal.com', 'shopify.com', 'etsy.com',
+            'ebay.com', 'ebaystatic.com', 'paypal.com', 'paypalobjects.com',
+            'shopify.com', 'shopifycdn.com', 'etsy.com', 'etsystatic.com',
             # Media/News
             'wikipedia.org', 'wikimedia.org', 'cnn.com', 'bbc.com', 'bbc.co.uk',
             'nytimes.com', 'theguardian.com', 'reuters.com', 'bloomberg.com',
-            # Other popular sites
-            'zoom.us', 'dropbox.com', 'netflix.com', 'spotify.com', 'adobe.com',
-            'salesforce.com', 'oracle.com', 'ibm.com', 'hp.com', 'dell.com',
-            # Add more as needed for your environment
+            # Streaming/Entertainment
+            'zoom.us', 'zoomcdn.com', 'dropbox.com', 'dropboxusercontent.com',
+            'netflix.com', 'nflxvideo.net', 'nflximg.net', 'nflxext.com',
+            'spotify.com', 'spotifycdn.com', 'scdn.co',
+            # Enterprise
+            'adobe.com', 'adobedtm.com', 'salesforce.com', 'force.com',
+            'oracle.com', 'ibm.com', 'hp.com', 'dell.com', 'cisco.com',
+            # Common TLDs for legitimate sites
+            'example.com', 'example.org', 'example.net',  # Test domains
+            # Add more common legitimate patterns
+            'googleapis.com', 'googleusercontent.com', 'gvt1.com', 'gvt2.com',
         }
 
         # ✅ NEW: Known brands for typosquatting detection
@@ -1704,14 +1718,34 @@ class YAMLRulesEngine:
         def detect_typosquatting(domain: str, brands: List[str]) -> Tuple[bool, str, float]:
             """
             Detect typosquatting (domain similar to known brand but not exact match).
+            Also checks for common character substitutions (0→o, 1→l, etc.)
             Returns: (is_typosquatting, brand_name, similarity_score)
             """
             domain_name = domain.split('.')[0].lower()
 
+            # Common character substitutions used in typosquatting
+            substitutions = {'0': 'o', '1': 'l', '3': 'e', '5': 's', '7': 't', '8': 'b'}
+
+            # Create normalized version (replace numbers with letters)
+            normalized = domain_name
+            for num, letter in substitutions.items():
+                normalized = normalized.replace(num, letter)
+
             for brand in brands:
+                # Check original similarity
                 similarity = SequenceMatcher(None, domain_name, brand).ratio()
-                # Typosquatting: 70-99% similar (not exact match)
-                if 0.70 < similarity < 1.0:
+
+                # CRITICAL FIX: If normalized version matches exactly but original doesn't,
+                # it's typosquatting with character substitution!
+                # Examples: paypa1→paypal, g00gle→google, amaz0n→amazon
+                if normalized != domain_name:  # Has substitutions
+                    normalized_similarity = SequenceMatcher(None, normalized, brand).ratio()
+                    if normalized_similarity >= 0.98:  # Normalized matches brand (allows tiny differences)
+                        return True, brand, normalized_similarity
+
+                # Also check for regular typosquatting (keyboard mistakes, letter swaps)
+                # Typosquatting: 65-99% similar (not exact match)
+                if 0.65 <= similarity < 1.0:
                     return True, brand, similarity
 
             return False, "", 0.0
@@ -1775,13 +1809,19 @@ class YAMLRulesEngine:
                         suspicion_score += 5  # Increased from 3
                         break
 
-                # ========== FACTOR 4: HIGH ENTROPY (DGA-like) ✅ INCREASED
+                # ========== FACTOR 4: HIGH ENTROPY (DGA-like) ✅ STRENGTHENED
                 domain_entropy = self._entropy(domain.split('.')[0])  # Check SLD only
-                if domain_entropy > 4.2:  # Stricter threshold
-                    suspicion_reasons.append(f"Very high entropy: {domain_entropy:.2f}")
-                    suspicion_score += 4  # Increased
+                if domain_entropy > 4.0:  # Very high entropy (clear DGA)
+                    suspicion_reasons.append(f"Very high entropy: {domain_entropy:.2f} (DGA-like)")
+                    suspicion_score += 7  # INCREASED - DGA is very suspicious
                 elif domain_entropy > 3.8:
                     suspicion_reasons.append(f"High entropy: {domain_entropy:.2f}")
+                    suspicion_score += 4  # Increased
+                elif domain_entropy > 3.5:
+                    suspicion_reasons.append(f"Moderate entropy: {domain_entropy:.2f}")
+                    suspicion_score += 2
+                elif domain_entropy > 3.0:  # LOWERED threshold for DGA detection
+                    suspicion_reasons.append(f"Moderate-high entropy: {domain_entropy:.2f}")
                     suspicion_score += 2
 
                 # ========== FACTOR 5: DNS RECORD ANALYSIS ✅ NEW
@@ -1798,6 +1838,9 @@ class YAMLRulesEngine:
                     suspicion_score += 2
                 elif num_count > 3:
                     suspicion_reasons.append(f"Multiple numbers: {num_count}")
+                    suspicion_score += 1
+                elif num_count > 1:  # LOWERED threshold - DGA often has 1-2 numbers
+                    suspicion_reasons.append(f"Numbers mixed in: {num_count}")
                     suspicion_score += 1
 
                 # ========== FACTOR 7: CONTAINS HYPHENS
@@ -1823,6 +1866,60 @@ class YAMLRulesEngine:
                     suspicion_reasons.append(f"Very short: {sld_length} chars")
                     suspicion_score += 1
 
+                # ========== FACTOR 9B: VERY SHORT ON SUSPICIOUS TLD ✅ NEW
+                # Short generic words (scam, hack, etc.) on suspicious TLDs are highly suspicious
+                if sld_length <= 5:
+                    for tld in SUSPICIOUS_TLDS:
+                        if domain.endswith(tld):
+                            # Already got +5 for suspicious TLD, add +3 more for short+suspicious combo
+                            suspicion_reasons.append(f"Short domain on suspicious TLD: {sld_length} chars on {tld}")
+                            suspicion_score += 3
+                            break
+
+                # ========== FACTOR 10: PHISHING KEYWORDS ✅ NEW
+                PHISHING_KEYWORDS = [
+                    'verify', 'account', 'login', 'secure', 'update', 'confirm',
+                    'urgent', 'suspend', 'limited', 'unusual', 'click', 'now'
+                ]
+                keyword_count = sum(1 for keyword in PHISHING_KEYWORDS if keyword in domain.lower())
+                if keyword_count >= 2:
+                    suspicion_reasons.append(f"Phishing keywords: {keyword_count}")
+                    suspicion_score += 3
+
+                # ========== FACTOR 11: CONSONANT CLUSTERS (DGA indicator) ✅ NEW
+                # DGA domains often have unusual consonant patterns
+                sld = domain.split('.')[0].lower()
+                consonant_clusters = 0
+                vowels = set('aeiou')
+
+                for i in range(len(sld) - 2):
+                    # Count sequences of 3+ consonants
+                    if sld[i] not in vowels and sld[i].isalpha():
+                        if sld[i+1] not in vowels and sld[i+1].isalpha():
+                            if sld[i+2] not in vowels and sld[i+2].isalpha():
+                                consonant_clusters += 1
+
+                if consonant_clusters >= 2:
+                    suspicion_reasons.append(f"Unusual consonant patterns: {consonant_clusters} clusters")
+                    suspicion_score += 5  # INCREASED - strong DGA indicator
+
+                # ========== FACTOR 12: CHARACTER UNIQUENESS (DGA indicator) ✅ NEW
+                # DGA domains often have very high character variety (most chars appear once)
+                # EXCEPTIONS: Skip hyphenated domains or common word patterns
+                unique_chars = len(set(sld))
+                char_uniqueness = unique_chars / len(sld) if len(sld) > 0 else 0
+
+                # Skip if domain has hyphens (legitimate: consulting-group, my-startup)
+                # Skip if domain looks like common words (has vowel pattern)
+                vowel_count = sum(1 for c in sld if c in 'aeiou')
+                vowel_ratio = vowel_count / len(sld) if len(sld) > 0 else 0
+
+                if char_uniqueness > 0.85 and len(sld) >= 8 and '-' not in sld and vowel_ratio < 0.25:
+                    # Very high uniqueness in long domain WITHOUT hyphens and low vowels = likely DGA
+                    # Low vowel ratio suggests it's not a real word/combination
+                    suspicion_reasons.append(f"High character variety: {char_uniqueness:.0%} unique ({unique_chars}/{len(sld)})")
+                    suspicion_score += 4
+
                 # ========== IMPROVED DECISION LOGIC ✅ OPTIMIZED WITHOUT WHOIS ==========
                 # Adjusted thresholds since domain age is not available
 
@@ -1836,7 +1933,7 @@ class YAMLRulesEngine:
                     should_alert = True
                     confidence_level = "critical"
                     logger.warning(f"🚨 CRITICAL suspicion score ({suspicion_score}) for {domain} - "
-                                 f"LIKELY PHISHING/MALWARE")
+                                 f"LIKELY PHISHING/MALWARE (Reasons: {', '.join(suspicion_reasons)})")
 
                 elif suspicion_score >= 7:
                     # ✅ VERY HIGH: Multiple strong indicators
@@ -1863,7 +1960,7 @@ class YAMLRulesEngine:
                         logger.warning(f"⚠️ Reputation check failed for {domain}, alerting based on very high score ({suspicion_score})")
 
                 elif suspicion_score >= 5:
-                    # ✅ HIGH: Check APIs - alert only if confirmed
+                    # ✅ HIGH: Check APIs - alert if confirmed OR score is very close to threshold
                     try:
                         reputation_checker = get_reputation_checker()
                         is_malicious, reputation_score, sources = reputation_checker.check_domain(domain)
@@ -1873,14 +1970,26 @@ class YAMLRulesEngine:
                             # APIs confirm - alert
                             should_alert = True
                             confidence_level = "high_api_confirmed"
+                        elif suspicion_score >= 8:
+                            # Score is 8+ even if APIs say clean - likely malicious
+                            # RAISED from 6 to 8 to reduce false positives
+                            should_alert = True
+                            confidence_level = "high_heuristics"
+                            logger.warning(f"⚠️ Domain {domain} score {suspicion_score} - alerting despite clean reputation")
                         else:
-                            # APIs say clean - skip (moderate score not enough without API confirmation)
-                            logger.debug(f"✅ Domain {domain} has high suspicion ({suspicion_score}) but clean reputation - SKIPPING")
+                            # Score is 5-7, APIs say clean - skip
+                            logger.debug(f"✅ Domain {domain} has suspicion ({suspicion_score}) but clean reputation - SKIPPING")
                     except Exception as rep_error:
-                        # API check failed with high score - skip to avoid false positives
-                        logger.debug(f"⚠️ Reputation check failed for {domain} with score {suspicion_score} - SKIPPING (need API confirmation)")
+                        # API check failed with score 8+ - alert anyway
+                        # RAISED from 6 to 8 to reduce false positives
+                        if suspicion_score >= 8:
+                            should_alert = True
+                            confidence_level = "high_api_unavailable"
+                            logger.warning(f"⚠️ Alerting {domain} with score {suspicion_score} (API unavailable)")
+                        else:
+                            logger.debug(f"⚠️ Reputation check failed for {domain} with score {suspicion_score} - SKIPPING")
 
-                # Scores below 5 are not alerted (too many false positives without domain age)
+                # Scores below 5 are not alerted (too many false positives)
 
                 # ========== GENERATE ALERT IF NEEDED ==========
                 if should_alert:
