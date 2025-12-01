@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, HttpUrl
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
 from psycopg2.extras import Json
 
-from auth import get_current_active_user, require_permission, User
+from api.dependencies.auth import get_current_active_user, require_permission, User
 from database import get_db
 from syslog_integration import get_syslog_manager, SyslogClient
 from webhook_integration import get_webhook_manager, WebhookClient

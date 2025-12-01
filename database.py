@@ -97,14 +97,21 @@ class Database:
                     if query_upper.startswith('SELECT') or 'RETURNING' in query_upper:
                         if fetch_one:
                             result = cur.fetchone()
-                            return dict(result) if result else None
+                            result_dict = dict(result) if result else None
                         elif fetch_all:
-                            return [dict(row) for row in cur.fetchall()]
+                            result_dict = [dict(row) for row in cur.fetchall()]
+                        else:
+                            result_dict = None
 
-                    # Commit for INSERT/UPDATE/DELETE (after fetching RETURNING results if any)
-                    if not query_upper.startswith('SELECT'):
-                        conn.commit()
-                        return None
+                        # Commit if this is an INSERT/UPDATE/DELETE with RETURNING
+                        if not query_upper.startswith('SELECT'):
+                            conn.commit()
+
+                        return result_dict
+
+                    # Commit for INSERT/UPDATE/DELETE without RETURNING
+                    conn.commit()
+                    return None
 
         except Exception as e:
             logger.error(f"❌ Query execution failed: {e}")

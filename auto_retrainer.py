@@ -17,6 +17,22 @@ import schedule
 from model_trainer import ModelTrainer
 from anomaly_detector import AnomalyDetector
 
+# Import notification system
+try:
+    from notifications import get_notification_manager
+    NOTIFICATIONS_AVAILABLE = True
+except ImportError:
+    NOTIFICATIONS_AVAILABLE = False
+    logger.warning("⚠️  Notifications module not available")
+
+# Import webhook integration
+try:
+    from webhook_integration import WebhookClient
+    WEBHOOK_AVAILABLE = True
+except ImportError:
+    WEBHOOK_AVAILABLE = False
+    logger.warning("⚠️  Webhook module not available")
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -179,15 +195,62 @@ class AutoRetrainer:
     def _send_notification(self, message: str, level: str = "info"):
         """Send notification based on configuration"""
         notifications = self.auto_config.get('notifications', {})
-        
-        if notifications.get('email_enabled', False):
-            # TODO: Implement email notification
-            logger.info(f"📧 Email notification: {message}")
-        
-        if notifications.get('webhook_enabled', False):
-            # TODO: Implement webhook notification
-            logger.info(f"🔗 Webhook notification: {message}")
-        
+
+        # Email notifications (via NotificationManager if available)
+        if notifications.get('email_enabled', False) and NOTIFICATIONS_AVAILABLE:
+            try:
+                notif_manager = get_notification_manager()
+                # Create anomaly-like event for notification system
+                event = {
+                    'anomaly_type': 'auto_retrain_event',
+                    'severity': 'medium' if level.lower() == 'info' else 'high',
+                    'message': message,
+                    'timestamp': datetime.now().isoformat()
+                }
+                notif_manager.send_notification(event)
+                logger.info(f"✅ Email notification sent: {message}")
+            except Exception as e:
+                logger.error(f"❌ Email notification failed: {e}")
+        elif notifications.get('email_enabled', False):
+            logger.warning(f"⚠️  Email notification requested but NotificationManager not available: {message}")
+
+        # Webhook notifications
+        if notifications.get('webhook_enabled', False) and WEBHOOK_AVAILABLE:
+            try:
+                # Get webhook configs from database
+                from database import get_db
+                db = get_db()
+                webhook_configs = db.execute_query("""
+                    SELECT * FROM webhook_configs WHERE enabled = TRUE
+                """, fetch_all=True)
+
+                for config in (webhook_configs or []):
+                    try:
+                        client = WebhookClient(
+                            url=config['url'],
+                            webhook_type=config.get('webhook_type', 'generic'),
+                            secret=config.get('secret')
+                        )
+
+                        # Send webhook with retrain event
+                        event = {
+                            'event_type': 'auto_retrain',
+                            'severity': level,
+                            'message': message,
+                            'timestamp': datetime.now().isoformat()
+                        }
+
+                        success = client.send_notification(event)
+                        if success:
+                            logger.info(f"✅ Webhook notification sent to {config['url']}: {message}")
+                    except Exception as e:
+                        logger.error(f"❌ Webhook notification failed for {config['url']}: {e}")
+            except Exception as e:
+                logger.error(f"❌ Webhook notification setup failed: {e}")
+        elif notifications.get('webhook_enabled', False):
+            logger.warning(f"⚠️  Webhook notification requested but WebhookClient not available: {message}")
+
+        # Always log the notification
         log_level = notifications.get('log_level', 'INFO')
         if level.upper() == log_level or level == 'error':
             logger.info(f"🔔 Notification: {message}")

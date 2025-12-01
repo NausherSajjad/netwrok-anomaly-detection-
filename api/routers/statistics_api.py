@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from auth import get_current_active_user, require_permission, User
+from api.dependencies.auth import get_current_active_user, require_permission, User
 from database import get_db
 
 # Configure logging

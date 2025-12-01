@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from datetime import timedelta
 
-from auth import (
+from api.dependencies.auth import (
     authenticate_user, create_access_token, get_current_active_user,
     create_user, User, Token, RegisterRequest, LoginRequest,
     ACCESS_TOKEN_EXPIRE_MINUTES, RolePermissions
@@ -92,7 +92,7 @@ async def register(register_data: RegisterRequest):
     Register a new user
     """
     # Check if user already exists
-    from auth import get_user
+    from api.dependencies.auth import get_user
     existing_user = get_user(register_data.username)
     if existing_user:
         raise HTTPException(

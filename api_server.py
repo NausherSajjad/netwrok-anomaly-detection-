@@ -18,19 +18,19 @@ from pydantic import BaseModel
 import uvicorn
 
 from database import get_db
-from auth_endpoints import auth_router
-from auth import User, get_current_active_user
+from api.routers.auth_endpoints import auth_router
+from api.dependencies.auth import User, get_current_active_user
 from notifications import get_notification_manager
 
 # ============================================================================
-# Import new API routers
+# Import API routers from consolidated /api folder structure
 # All backend functionality is organized into separate router modules
 # ============================================================================
-from settings_api import router as settings_router
-from statistics_api import router as statistics_router
-from analyzers_api import router as analyzers_router
-from retrain_api import router as retrain_router
-from integrations_api import router as integrations_router
+from api.routers.settings_api import router as settings_router
+from api.routers.statistics_api import router as statistics_router
+from api.routers.analyzers_api import router as analyzers_router
+from api.routers.retrain_api import router as retrain_router
+from api.routers.integrations_api import router as integrations_router
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
